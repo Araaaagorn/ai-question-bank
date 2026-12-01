@@ -53,7 +53,7 @@ static cJSON *parse(const char *body,size_t length,const char *first,const char 
     return root;
 }
 enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,const char *method,
-                                  const char *body,size_t length,const AppConfig *cfg) {
+                                  const char *body,size_t length,const AppConfig *cfg, sqlite3 *db) {
     SessionInfo s_info;
     if (session_lookup(extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
         return error_json(conn,401,"UNAUTHORIZED");
@@ -79,14 +79,14 @@ enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,co
         }
         if (!number) return error_json(conn,400,"INVALID_REQUEST");
         TeacherExecution execution; cJSON *access=NULL;
-        const char *code=teacher_api_resolve(cfg,session->user_id,session->role,(int)number,0,&execution,&access);
+        const char *code=teacher_api_resolve(cfg,db,session->user_id,session->role,(int)number,0,&execution,&access);
         teacher_api_clear(&execution);
         if (code && !access) return error_json(conn,teacher_api_error_status(code),code);
         return send_json(conn,200,access);
     }
     if (strcmp(session->role,"teacher")) return error_json(conn,403,"TEACHER_REQUIRED");
     cJSON *value=NULL; const char *code=NULL;
-    if (!strcmp(method,"GET")) code=teacher_api_metadata(cfg,session->user_id,&value);
+    if (!strcmp(method,"GET")) code=teacher_api_metadata(cfg,db,session->user_id,&value);
     else if (!strcmp(method,"PUT") || !strcmp(method,"PATCH")) {
         const char *media=MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Content-Type");
         if (!media || strncmp(media,"application/json",16) || (media[16] && media[16]!=';')) return error_json(conn,415,"UNSUPPORTED_MEDIA_TYPE");
@@ -96,15 +96,15 @@ enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,co
         if (put) {
             cJSON *key=cJSON_GetObjectItemCaseSensitive(root,"api_key"),*model=cJSON_GetObjectItemCaseSensitive(root,"model");
             if (!cJSON_IsString(key) || (model && !cJSON_IsString(model))) code="INVALID_REQUEST";
-            else code=teacher_api_save(cfg,session->user_id,key->valuestring,model ? model->valuestring : "deepseek-flash",1);
+            else code=teacher_api_save(cfg,db,session->user_id,key->valuestring,model ? model->valuestring : "deepseek-flash",1);
             if (cJSON_IsString(key)) OPENSSL_cleanse(key->valuestring,strlen(key->valuestring));
         } else {
             cJSON *enabled=cJSON_GetObjectItemCaseSensitive(root,"enabled");
             if (!cJSON_IsBool(enabled)) code="INVALID_REQUEST";
-            else code=teacher_api_toggle(cfg,session->user_id,cJSON_IsTrue(enabled));
+            else code=teacher_api_toggle(cfg,db,session->user_id,cJSON_IsTrue(enabled));
         }
         cJSON_Delete(root);
-        if (!code) code=teacher_api_metadata(cfg,session->user_id,&value);
+        if (!code) code=teacher_api_metadata(cfg,db,session->user_id,&value);
     } else return error_json(conn,405,"METHOD_NOT_ALLOWED");
     if (code) { cJSON_Delete(value); return error_json(conn,teacher_api_error_status(code),code); }
     cJSON *root=cJSON_CreateObject();
