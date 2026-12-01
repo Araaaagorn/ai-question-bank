@@ -111,15 +111,100 @@ const ExamViewPage = (() => {
   async function load() {
     $('examError').classList.add('hidden');
     $('examLoading').classList.remove('hidden');
+    /* 导出策略区先隐藏，等详情返回按归属判定（PUT 仅创建者/管理员，docs/export.md §4.2） */
+    $('examPolicySection').classList.add('hidden');
     try {
       const exam = await API.examDetail(currentId);
       $('examEditBtn').classList.toggle('hidden', !canEditExam(exam));
       render(exam);
+      if (canEditExam(exam)) loadPolicy();
     } catch (e) {
       $('examErrorText').textContent = '加载试卷失败：' + (e.message || '未知错误');
       $('examError').classList.remove('hidden');
     } finally {
       $('examLoading').classList.add('hidden');
+    }
+  }
+
+  /* ── 导出与导出策略（docs/export.md） ── */
+
+  async function loadPolicy() {
+    $('examPolicySection').classList.remove('hidden');
+    $('examPolicyMsg').classList.add('hidden');
+    try {
+      const data = await API.exportPolicy(currentId);
+      const p = (data && data.export_policy) || {};
+      $('examPolicyAllowExport').checked = p.allow_export !== false;
+      $('examPolicyAllowAnswers').checked = p.allow_answers !== false;
+    } catch (e) {
+      /* 策略读取失败不阻塞浏览，保存时会再次遇到错误 */
+      $('examPolicyMsg').textContent = '策略读取失败：' + (e.message || '未知错误');
+      $('examPolicyMsg').classList.remove('hidden');
+    }
+  }
+
+  function exportErrorMessage(err) {
+    const code = err && err.code;
+    if (code === 'EXPORT_FORBIDDEN') return '该试卷不允许导出';
+    if (code === 'EXPORT_UNSUPPORTED_FORMAT') return '不支持的导出格式';
+    if (code === 'EXPORT_NOT_FOUND') return '试卷不存在或不可导出';
+    if (code === 'EXPORT_TOO_LARGE') return '导出内容过大（超过 8 MiB）';
+    if (code === 'EXPORT_OPTION_UNSUPPORTED') return '该导出选项暂不支持';
+    return (err && err.message) || '导出失败，请重试';
+  }
+
+  async function doExport() {
+    const btn = $('examExportBtn');
+    const msg = $('examExportMsg');
+    msg.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = '导出中...';
+    try {
+      const result = await API.exportExam(currentId, $('examExportFormat').value, {
+        options: $('examExportOptions').checked,
+        answers: $('examExportAnswers').checked,
+        analysis: $('examExportAnalysis').checked
+      });
+      /* 触发浏览器下载（fetch 携带 token，不能用 <a href> 直链） */
+      const url = window.URL.createObjectURL(result.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = result.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      msg.textContent = '已导出：' + result.filename;
+      msg.className = 'form-hint is-ok';
+      msg.classList.remove('hidden');
+    } catch (e) {
+      msg.textContent = '导出失败：' + exportErrorMessage(e);
+      msg.className = 'form-hint is-error';
+      msg.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '导出';
+    }
+  }
+
+  async function savePolicy() {
+    const btn = $('examPolicySaveBtn');
+    const msg = $('examPolicyMsg');
+    msg.classList.add('hidden');
+    btn.disabled = true;
+    try {
+      await API.updateExportPolicy(currentId, {
+        allow_export: $('examPolicyAllowExport').checked,
+        allow_answers: $('examPolicyAllowAnswers').checked
+      });
+      msg.textContent = '导出策略已保存';
+      msg.className = 'form-hint is-ok';
+    } catch (e) {
+      msg.textContent = '保存失败：' + exportErrorMessage(e);
+      msg.className = 'form-hint is-error';
+    } finally {
+      msg.classList.remove('hidden');
+      btn.disabled = false;
     }
   }
 
@@ -153,5 +238,5 @@ const ExamViewPage = (() => {
     }).join('') || '<p class="empty-state">该试卷还没有题目</p>';
   }
 
-  return { show, load };
+  return { show, load, export: doExport, savePolicy };
 })();
