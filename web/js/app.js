@@ -22,6 +22,9 @@ function route() {
   /* 题目表单页同理，只在 #question-form/ 下显示；
    * 集中隐藏可避免每个页面的 show() 都要枚举新页面。 */
   $('page-question-form').classList.add('hidden');
+  /* 投稿页与审核页同理 */
+  $('page-question-submit').classList.add('hidden');
+  $('page-review').classList.add('hidden');
   if (hash === '#register') {
     RegisterPage.show();
     return;
@@ -46,6 +49,10 @@ function route() {
   $('userInfo').textContent = user ? (user.name || user.username) : '';
   /* 「AI 配置」入口只对教师显示：该接口对 student/admin 一律 403 */
   $('teacherApiNavBtn').classList.toggle('hidden', !(user && user.role === 'teacher'));
+  /* 「投稿」对登录用户开放（student 提交进待审队列，teacher/admin 直接生效）；
+   * 「审核」队列对 teacher/admin 可查（POST /review 仅 teacher，admin 只读） */
+  $('questionSubmitNavBtn').classList.toggle('hidden', !user);
+  $('reviewNavBtn').classList.toggle('hidden', !(user && (user.role === 'teacher' || user.role === 'admin')));
 
   if (hash === '#questions') {
     QuestionsPage.show();
@@ -55,6 +62,10 @@ function route() {
   } else if (hash.startsWith('#question-form/')) {
     const id = hash.split('/').slice(1).join('/');
     QuestionFormPage.show(id);
+  } else if (hash === '#question-submit') {
+    QuestionSubmitPage.show();
+  } else if (hash === '#review') {
+    ReviewPage.show();
   } else if (hash === '#exams') {
     ExamsPage.show();
   } else if (hash.startsWith('#exam-form/')) {
@@ -108,6 +119,15 @@ window.app = {
   /* ── 试卷 ── */
   openExams() {
     navigate('#exams');
+  },
+
+  /* ── 投稿与审核 ── */
+  openQuestionSubmit() {
+    navigate('#question-submit');
+  },
+
+  openReview() {
+    navigate('#review');
   },
 
   reloadExams() {
