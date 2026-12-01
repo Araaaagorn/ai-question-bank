@@ -69,7 +69,46 @@ systemctl status ai-question-bank          # 查看运行状态
 journalctl -u ai-question-bank -f          # 查看日志
 ```
 
-## 6. 常见问题
+## 6. nginx 前置：静态资源卸载与接口限流（T1-H / T3-C）
+
+生产环境建议在 C 服务前置 nginx：静态文件由 nginx 直出（不再占用 MHD 唯一
+请求线程），`/api/v1/*` 反代到 C 服务，并按 IP 对登录/对话接口限速。
+配置与拓扑见 `deploy/nginx/ai-question-bank.conf`（含注释）。
+
+```bash
+# 1) 安装
+sudo apt-get install -y nginx
+
+# 2) 复制两份配置（conf 里的 root 路径按实际部署修改！）
+sudo cp deploy/nginx/ai-question-bank.conf /etc/nginx/conf.d/ai-question-bank.conf
+sudo cp deploy/nginx/proxy_params_common.conf /etc/nginx/proxy_params_common.conf
+sudo vim /etc/nginx/conf.d/ai-question-bank.conf   # root /opt/ai-question-bank/web → 实际路径
+
+# 3) 语法检查并生效
+sudo nginx -t && sudo systemctl reload nginx
+
+# 4) 验证：静态 200、API 经代理 200、限流生效（快速请求出现 429）
+curl -I http://<服务器IP>/                         # 200，Cache-Control: no-cache
+curl -I http://<服务器IP>/js/api.js                # 200，max-age=300 协商缓存
+curl http://<服务器IP>/api/v1/health               # {"status":"ok"}
+python3 scripts/bench_static.py --url http://<服务器IP> --scenario rate --concurrency 8
+```
+
+要点：
+
+- **C 服务只保留内网可达**：8000 端口用防火墙限制仅本机/内网访问，外部入口统一走 nginx 80。
+- **压测对比**（对接 `docs/压测基线报告.md` 的 T0-1 基线）：
+  ```bash
+  python3 scripts/bench_static.py --url http://127.0.0.1:8000 --scenario static --concurrency 16 --duration 10   # 直连基线
+  python3 scripts/bench_static.py --url http://127.0.0.1:80   --scenario static --concurrency 16 --duration 10   # nginx 直出
+  python3 scripts/bench_static.py --url http://127.0.0.1:80   --scenario health --concurrency 16 --duration 10   # API 经代理回退检查
+  ```
+- **限流阈值**（登录 2r/s、对话 5r/s、其余 API 20r/s、单 IP 64 连接）在 conf
+  顶部集中定义，按压测结果调整；命中返回 429，前端 `chat.js` 已有友好文案。
+- **熔断（T3-C 后半）**：模型服务 429/5xx 的 circuit breaker 属后端实现，
+  依赖 T1-F 线程池落地，本配置不含。
+
+## 7. 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
