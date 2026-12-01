@@ -354,6 +354,12 @@ const ChatPage = (() => {
       message = '已取消解答。';
     } else if (e.code === 'CLIENT_TIMEOUT') {
       message = '等待解答超时，请稍后重试。';
+    } else if (e.status === 429) {
+      /* nginx limit_req（T3-C）：客户端触发限流，稍候即可，无需人工介入 */
+      message = '请求过于频繁，请稍等几秒再试。';
+    } else if (e.status === 502 || e.status === 503 || e.status === 504) {
+      /* nginx 代理层错误：后端不可达或过载（与后端自身的业务错误区分开） */
+      message = '服务暂时不可用（网关 ' + e.status + '），请稍后重试。';
     } else if (e.status === 401 || e.code === 'UNAUTHORIZED') {
       message = '登录已过期，请重新登录。';
     }
