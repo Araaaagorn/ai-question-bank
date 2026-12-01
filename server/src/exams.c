@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,12 +12,19 @@
 #include "cJSON.h"
 #include "kv_store.h"
 #include "exams.h"
+#include "ids.h"
 
 #define EXAMS_NS "edata"
 #define EXAMS_MAX_NAME 100
 #define EXAMS_MAX_DESCRIPTION 1000
 #define EXAMS_MAX_QUESTIONS 200
 #define EXAMS_MAX_SCORE 1000.0
+
+/* 事务互斥（T1-E）：BEGIN IMMEDIATE…COMMIT 是连接级状态，多线程共享同一
+ * 连接直接调用时（T0-2 并发测试场景）必须串行化整个读改写事务段，
+ * 否则出现丢失更新/事务串扰；连接池（每请求独占连接）下该锁无竞争，
+ * 仅为兜底——业务语义由事务本身保证。 */
+static pthread_mutex_t g_exams_txn_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── 工具 ── */
 
@@ -99,18 +107,7 @@ static int set_updated(sqlite3 *db, int id) {
 }
 
 static int next_exam_id(sqlite3 *db, int *out) {
-    int count = 0;
-    char **keys = kv_list_keys(db, EXAMS_NS, &count);
-    if (keys == NULL) return EXAMS_STORE_FAILED;
-
-    int max_id = 0;
-    for (int i = 0; i < count; i++) {
-        int id = 0;
-        if (kv_str_to_int(keys[i], &id) == 0 && id > max_id) max_id = id;
-    }
-    kv_free_str_array(keys);
-    *out = max_id + 1;
-    return EXAMS_OK;
+    return id_next(db, EXAMS_NS, out) == 0 ? EXAMS_OK : EXAMS_STORE_FAILED;
 }
 
 /* 读取已存储的 questions JSON，始终返回数组（失败/OOM 返回 NULL）。 */
@@ -445,7 +442,7 @@ int exams_set_status(sqlite3 *db, int id, const char *status) {
     return set_updated(db, id);
 }
 
-int exams_set_questions(sqlite3 *db, int id, const cJSON *questions) {
+static int set_questions_locked(sqlite3 *db, int id, const cJSON *questions) {
     if (db == NULL || id <= 0 || questions == NULL) return EXAMS_INVALID_REQUEST;
 
     char status[16];
@@ -493,7 +490,27 @@ int exams_set_questions(sqlite3 *db, int id, const cJSON *questions) {
     return set_updated(db, id);
 }
 
-int exams_append_question(sqlite3 *db, int id, int question_id, double score) {
+/* T1-E：整体替换是「读-校验-写」读改写，包进 BEGIN IMMEDIATE 事务，
+ * 并发下不会出现半套写入（docs/exams.md §11）。 */
+int exams_set_questions(sqlite3 *db, int id, const cJSON *questions) {
+    if (db == NULL || id <= 0 || questions == NULL) return EXAMS_INVALID_REQUEST;
+    pthread_mutex_lock(&g_exams_txn_lock);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return EXAMS_STORE_FAILED;
+    }
+    int rc = set_questions_locked(db, id, questions);
+    if (rc != EXAMS_OK || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (rc == EXAMS_OK) rc = EXAMS_STORE_FAILED;
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_exams_txn_lock);
+    return EXAMS_OK;
+}
+
+static int append_question_locked(sqlite3 *db, int id, int question_id, double score) {
     if (db == NULL || id <= 0) return EXAMS_INVALID_REQUEST;
     if (question_id <= 0) return EXAMS_INVALID_QUESTION;
     if (!valid_score(score)) return EXAMS_INVALID_REQUEST;
@@ -548,7 +565,27 @@ int exams_append_question(sqlite3 *db, int id, int question_id, double score) {
     return set_updated(db, id);
 }
 
-int exams_remove_question(sqlite3 *db, int id, int question_id) {
+/* T1-E：追加是「读 questions JSON → 修改 → 写回」读改写，包进事务消除
+ * 并发丢失更新（T0-2 不变量：卷内题目数 == 成功追加次数）。 */
+int exams_append_question(sqlite3 *db, int id, int question_id, double score) {
+    if (db == NULL || id <= 0) return EXAMS_INVALID_REQUEST;
+    pthread_mutex_lock(&g_exams_txn_lock);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return EXAMS_STORE_FAILED;
+    }
+    int rc = append_question_locked(db, id, question_id, score);
+    if (rc != EXAMS_OK || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (rc == EXAMS_OK) rc = EXAMS_STORE_FAILED;
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_exams_txn_lock);
+    return EXAMS_OK;
+}
+
+static int remove_question_locked(sqlite3 *db, int id, int question_id) {
     if (db == NULL || id <= 0 || question_id <= 0) return EXAMS_INVALID_REQUEST;
 
     char status[16];
@@ -594,6 +631,25 @@ int exams_remove_question(sqlite3 *db, int id, int question_id) {
     }
     cJSON_free(json);
     return set_updated(db, id);
+}
+
+/* T1-E：移除同样是「读 questions JSON → 修改 → 写回」读改写，包进事务。 */
+int exams_remove_question(sqlite3 *db, int id, int question_id) {
+    if (db == NULL || id <= 0 || question_id <= 0) return EXAMS_INVALID_REQUEST;
+    pthread_mutex_lock(&g_exams_txn_lock);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return EXAMS_STORE_FAILED;
+    }
+    int rc = remove_question_locked(db, id, question_id);
+    if (rc != EXAMS_OK || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (rc == EXAMS_OK) rc = EXAMS_STORE_FAILED;
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_exams_txn_lock);
+    return EXAMS_OK;
 }
 
 int exams_delete(sqlite3 *db, int id) {
@@ -659,7 +715,7 @@ int exams_list(sqlite3 *db, int viewer_id, const char *viewer_role,
     return EXAMS_OK;
 }
 
-int exams_purge_question(sqlite3 *db, int question_id) {
+static int purge_question_locked(sqlite3 *db, int question_id) {
     if (db == NULL || question_id <= 0) return EXAMS_INVALID_REQUEST;
 
     int total = 0;
@@ -733,6 +789,26 @@ int exams_purge_question(sqlite3 *db, int question_id) {
         }
     }
     kv_free_str_array(keys);
+    return EXAMS_OK;
+}
+
+/* T1-E：题目删除联动清理会写多张试卷，整体包进事务——任一卷写失败
+ * 即整体回滚，不留「部分卷已清理」的中间态（docs/exams.md §11）。 */
+int exams_purge_question(sqlite3 *db, int question_id) {
+    if (db == NULL || question_id <= 0) return EXAMS_INVALID_REQUEST;
+    pthread_mutex_lock(&g_exams_txn_lock);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return EXAMS_STORE_FAILED;
+    }
+    int rc = purge_question_locked(db, question_id);
+    if (rc != EXAMS_OK || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (rc == EXAMS_OK) rc = EXAMS_STORE_FAILED;
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&g_exams_txn_lock);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_exams_txn_lock);
     return EXAMS_OK;
 }
 

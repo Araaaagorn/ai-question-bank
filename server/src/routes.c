@@ -24,6 +24,7 @@
 #include "config.h"
 #include "db.h"
 #include "kv_store.h"
+#include "ids.h"
 #include "exams.h"
 #include "export.h"
 #include "routes.h"
@@ -113,7 +114,7 @@ static int validate_password(const char *pw) {
 /* POST /api/v1/auth/register */
 static enum MHD_Result handle_register(struct MHD_Connection *conn,
                                        const char *body, size_t body_len,
-                                       const AppConfig *cfg) {
+                                       const AppConfig *cfg, sqlite3 *db) {
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -186,7 +187,7 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "服务器内部错误");
     }
 
-    int ret = db_create_user(cfg->db, username, hash, req_role);
+    int ret = db_create_user(db, username, hash, req_role);
     free(hash);
     free(req_role);
 
@@ -200,7 +201,7 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
     }
 
     /* 注册成功后自动登录，为其创建 session */
-    char *user_json = db_query_user_by_username(cfg->db, username);
+    char *user_json = db_query_user_by_username(db, username);
     if (user_json == NULL) {
         free(username);
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "注册成功但查询用户失败");
@@ -217,8 +218,12 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
         db_name = json_get_string(u_root, "name");
     }
 
-    const char *token = session_create(user_id, db_role ? db_role : "student",
-                                       db_name ? db_name : username);
+    char token_buf[SESSION_TOKEN_LEN + 1];
+    const char *token = NULL;
+    if (session_create(user_id, db_role ? db_role : "student",
+                       db_name ? db_name : username,
+                       token_buf, sizeof(token_buf)) == 0)
+        token = token_buf;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -252,12 +257,13 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
 /* POST /api/v1/admin/users：管理员创建账号（teacher/admin/student）。 */
 static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
                                                 const char *body, size_t body_len,
-                                                const AppConfig *cfg) {
+                                                const AppConfig *cfg, sqlite3 *db) {
     (void)body_len;
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL)
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0)
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
+    SessionInfo *s = &s_info;
     if (strcmp(s->role, "admin") != 0)
         return reply_error(conn, MHD_HTTP_FORBIDDEN, "仅管理员可执行此操作");
 
@@ -307,7 +313,7 @@ static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "服务器内部错误");
     }
 
-    int ret = db_create_user(cfg->db, username, hash, role);
+    int ret = db_create_user(db, username, hash, role);
     free(hash);
     free(role);
     if (ret == 1) {
@@ -320,7 +326,7 @@ static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
     }
 
     /* 管理员代他人创建，不自动登录，仅返回用户信息。 */
-    char *user_json = db_query_user_by_username(cfg->db, username);
+    char *user_json = db_query_user_by_username(db, username);
     if (user_json == NULL) {
         free(username);
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建成功但查询用户失败");
@@ -376,7 +382,7 @@ static enum MHD_Result handle_health(struct MHD_Connection *conn) {
 /* POST /api/v1/auth/login */
 static enum MHD_Result handle_login(struct MHD_Connection *conn,
                                     const char *body, size_t body_len,
-                                    const AppConfig *cfg) {
+                                    const AppConfig *cfg, sqlite3 *db) {
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -397,7 +403,7 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
     }
 
     /* 查询数据库中存储的 password_hash */
-    char *stored_hash = db_query_password_hash(cfg->db, username);
+    char *stored_hash = db_query_password_hash(db, username);
     if (stored_hash == NULL) {
         free(username);
         free(password);
@@ -420,7 +426,7 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
     }
 
     /* 查询用户信息用于创建 session */
-    char *user_json = db_query_user_by_username(cfg->db, username);
+    char *user_json = db_query_user_by_username(db, username);
     if (user_json == NULL) {
         free(username);
         free(password);
@@ -440,7 +446,11 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
         name = json_get_string(u_root, "name");
     }
 
-    const char *token = session_create(user_id, role ? role : "", name ? name : "");
+    char token_buf[SESSION_TOKEN_LEN + 1];
+    const char *token = NULL;
+    if (session_create(user_id, role ? role : "", name ? name : "",
+                       token_buf, sizeof(token_buf)) == 0)
+        token = token_buf;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -489,10 +499,11 @@ static enum MHD_Result handle_me(struct MHD_Connection *conn) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
                                                      "Authorization");
     const char *token = extract_bearer_token(auth);
-    Session *s = session_validate(token);
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(token, &s_info) != 0) {
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
     }
+    SessionInfo *s = &s_info;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -589,19 +600,10 @@ static long long parse_path_id(struct MHD_Connection *conn, const char *url,
     return id;
 }
 
-/* 计算下一个题目 id：扫描 qdata 现有 key 中的最大数字 id + 1。失败返回 -1。 */
+/* 计算下一个题目 id：由 counters 表原子自增（并发安全）。失败返回 -1。 */
 static int next_question_id(sqlite3 *db) {
-    int count = 0;
-    char **keys = kv_list_keys(db, "qdata", &count);
-    if (keys == NULL) return -1;
-
-    int max_id = 0;
-    for (int i = 0; i < count; i++) {
-        int id = 0;
-        if (kv_str_to_int(keys[i], &id) == 0 && id > max_id) max_id = id;
-    }
-    kv_free_str_array(keys);
-    return max_id + 1;
+    int id = 0;
+    return id_next(db, "qdata", &id) == 0 ? id : -1;
 }
 
 /* 从已解析的请求体中校验并提取题目字段。
@@ -752,7 +754,7 @@ static void free_question_fields(char *content, char *type, char *answer,
 static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
                                               const char *body, size_t body_len,
                                               const AppConfig *cfg,
-                                              const Session *s) {
+                                              const SessionInfo *s, sqlite3 *db) {
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -769,7 +771,7 @@ static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
     }
     cJSON_Delete(root);
 
-    int id = next_question_id(cfg->db);
+    int id = next_question_id(db);
     if (id <= 0) {
         free_question_fields(content, type, answer, analysis, options_json, kp_json);
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
@@ -786,23 +788,23 @@ static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
     const char *status = is_student ? "pending" : "active";
     const char *owner_id = is_student ? "" : uid;
 
-    if (kv_set(cfg->db, "qdata", key, "content", content) != 0 ||
-        kv_set(cfg->db, "qdata", key, "options", options_json) != 0 ||
-        kv_set(cfg->db, "qdata", key, "answer", answer) != 0 ||
-        kv_set(cfg->db, "qdata", key, "analysis",
+    if (kv_set(db, "qdata", key, "content", content) != 0 ||
+        kv_set(db, "qdata", key, "options", options_json) != 0 ||
+        kv_set(db, "qdata", key, "answer", answer) != 0 ||
+        kv_set(db, "qdata", key, "analysis",
                analysis ? analysis : "") != 0 ||
-        kv_set(cfg->db, "qdata", key, "type", type) != 0 ||
-        kv_set(cfg->db, "qdata", key, "knowledge_points", kp_json) != 0 ||
-        kv_set(cfg->db, "qdata", key, "teacher_id", owner_id) != 0 ||
-        kv_set(cfg->db, "qdata", key, "status", status) != 0 ||
-        kv_set(cfg->db, "qdata", key, "submitted_by", uid) != 0) {
+        kv_set(db, "qdata", key, "type", type) != 0 ||
+        kv_set(db, "qdata", key, "knowledge_points", kp_json) != 0 ||
+        kv_set(db, "qdata", key, "teacher_id", owner_id) != 0 ||
+        kv_set(db, "qdata", key, "status", status) != 0 ||
+        kv_set(db, "qdata", key, "submitted_by", uid) != 0) {
         free_question_fields(content, type, answer, analysis, options_json, kp_json);
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "create question failed");
     }
     free_question_fields(content, type, answer, analysis, options_json, kp_json);
 
-    cJSON *question = kv_to_question(key, cfg->db);
+    cJSON *question = kv_to_question(key, db);
     if (question == NULL) {
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "create question failed");
@@ -823,7 +825,8 @@ static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
 /* PUT /api/v1/questions/{id}：修改题目（teacher/admin；部分更新，未提供字段保留） */
 static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
                                               const char *url, const char *body,
-                                              size_t body_len, const AppConfig *cfg) {
+                                              size_t body_len, const AppConfig *cfg,
+                                              sqlite3 *db) {
     (void)body_len;
     long long id = parse_path_id(conn, url, "/api/v1/questions/",
                                  "{\"error\":\"question not found\"}");
@@ -833,7 +836,7 @@ static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
     snprintf(key, sizeof(key), "%lld", id);
 
     /* 目标题目必须存在 */
-    cJSON *old = kv_to_question(key, cfg->db);
+    cJSON *old = kv_to_question(key, db);
     if (old == NULL) {
         return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
     }
@@ -893,20 +896,20 @@ static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
     }
     cJSON_Delete(merged);
 
-    if (kv_set(cfg->db, "qdata", key, "content", content) != 0 ||
-        kv_set(cfg->db, "qdata", key, "options", options_json) != 0 ||
-        kv_set(cfg->db, "qdata", key, "answer", answer) != 0 ||
-        kv_set(cfg->db, "qdata", key, "analysis",
+    if (kv_set(db, "qdata", key, "content", content) != 0 ||
+        kv_set(db, "qdata", key, "options", options_json) != 0 ||
+        kv_set(db, "qdata", key, "answer", answer) != 0 ||
+        kv_set(db, "qdata", key, "analysis",
                analysis ? analysis : "") != 0 ||
-        kv_set(cfg->db, "qdata", key, "type", type) != 0 ||
-        kv_set(cfg->db, "qdata", key, "knowledge_points", kp_json) != 0) {
+        kv_set(db, "qdata", key, "type", type) != 0 ||
+        kv_set(db, "qdata", key, "knowledge_points", kp_json) != 0) {
         free_question_fields(content, type, answer, analysis, options_json, kp_json);
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "update question failed");
     }
     free_question_fields(content, type, answer, analysis, options_json, kp_json);
 
-    cJSON *question = kv_to_question(key, cfg->db);
+    cJSON *question = kv_to_question(key, db);
     if (question == NULL) {
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "update question failed");
@@ -927,7 +930,7 @@ static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
 /* DELETE /api/v1/questions/{id}：删除题目（teacher/admin） */
 static enum MHD_Result handle_question_delete(struct MHD_Connection *conn,
                                               const char *url,
-                                              const AppConfig *cfg) {
+                                              const AppConfig *cfg, sqlite3 *db) {
     long long id = parse_path_id(conn, url, "/api/v1/questions/",
                                  "{\"error\":\"question not found\"}");
     if (id == 0) return MHD_YES;
@@ -935,13 +938,13 @@ static enum MHD_Result handle_question_delete(struct MHD_Connection *conn,
     char key[32];
     snprintf(key, sizeof(key), "%lld", id);
 
-    cJSON *question = kv_to_question(key, cfg->db);
+    cJSON *question = kv_to_question(key, db);
     if (question == NULL) {
         return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
     }
     cJSON_Delete(question);
 
-    if (kv_delete_key(cfg->db, "qdata", key) != 0) {
+    if (kv_delete_key(db, "qdata", key) != 0) {
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "delete question failed");
     }
@@ -949,7 +952,7 @@ static enum MHD_Result handle_question_delete(struct MHD_Connection *conn,
     /* 题目删除联动（docs/exams.md §11，口径 E）：从所有试卷移除该引用并重排 position。
      * 题目已删除成功，试卷侧清理失败只是可修复的最终一致数据，
      * 不回滚为 500，只记录固定分类日志（不含用户内容）。 */
-    if (exams_purge_question(cfg->db, (int)id) != EXAMS_OK) {
+    if (exams_purge_question(db, (int)id) != EXAMS_OK) {
         fprintf(stderr, "[exams] purge_question_failed (question_id=%d)\n", (int)id);
     }
 
@@ -1012,7 +1015,7 @@ static long long parse_review_question_id(struct MHD_Connection *conn,
 static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
                                               const char *url, const char *body,
                                               size_t body_len, const AppConfig *cfg,
-                                              const Session *s) {
+                                              const SessionInfo *s, sqlite3 *db) {
     (void)body_len;
     long long id = parse_review_question_id(conn, url);
     if (id == 0) return MHD_YES;
@@ -1036,7 +1039,7 @@ static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
     char key[32];
     snprintf(key, sizeof(key), "%lld", id);
 
-    cJSON *question = kv_to_question(key, cfg->db);
+    cJSON *question = kv_to_question(key, db);
     if (question == NULL)
         return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
     cJSON *status_item = cJSON_GetObjectItem(question, "status");
@@ -1055,18 +1058,18 @@ static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
      * 注意：多次 kv_set 仍是独立 autocommit，非事务；单线程下无并发竞态，但极端
      * 磁盘/DB 故障可能部分写入。TODO：为 kv_store 增加事务包装，升级多线程时需加锁。 */
     if (approve) {
-        failed = kv_set(cfg->db, "qdata", key, "teacher_id", reviewer) != 0 ||
-                 kv_set(cfg->db, "qdata", key, "reviewed_by", reviewer) != 0 ||
-                 kv_set(cfg->db, "qdata", key, "status", "active") != 0;
+        failed = kv_set(db, "qdata", key, "teacher_id", reviewer) != 0 ||
+                 kv_set(db, "qdata", key, "reviewed_by", reviewer) != 0 ||
+                 kv_set(db, "qdata", key, "status", "active") != 0;
     } else {
-        failed = kv_set(cfg->db, "qdata", key, "reviewed_by", reviewer) != 0 ||
-                 kv_set(cfg->db, "qdata", key, "status", "rejected") != 0;
+        failed = kv_set(db, "qdata", key, "reviewed_by", reviewer) != 0 ||
+                 kv_set(db, "qdata", key, "status", "rejected") != 0;
     }
     if (failed)
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "review question failed");
 
-    cJSON *updated = kv_to_question(key, cfg->db);
+    cJSON *updated = kv_to_question(key, db);
     if (updated == NULL)
         return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                            "review question failed");
@@ -1086,13 +1089,14 @@ static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
 static enum MHD_Result handle_questions(struct MHD_Connection *conn,
                                         const char *url, const char *method,
                                         const char *body, size_t body_len,
-                                        const AppConfig *cfg) {
+                                        const AppConfig *cfg, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
         return reply_json(conn, MHD_HTTP_UNAUTHORIZED,
                           "{\"error\":\"未登录或 token 已过期\"}");
     }
+    SessionInfo *s = &s_info;
 
     /* PUT/DELETE 仅教师/管理员；审核仅教师；POST 新增对任意登录角色开放。 */
     const int is_review = (strcmp(method, "POST") == 0 &&
@@ -1136,7 +1140,7 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
             }
 
             int count;
-            char **keys = kv_list_keys(cfg->db, "qdata", &count);
+            char **keys = kv_list_keys(db, "qdata", &count);
             if (keys == NULL) {
                 return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                                   "{\"error\":\"query questions failed\"}");
@@ -1145,12 +1149,12 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
             cJSON *root = cJSON_CreateObject();
             cJSON *arr  = cJSON_AddArrayToObject(root, "questions");
             for (int i = 0; i < count; i++) {
-                char *st = kv_get(cfg->db, "qdata", keys[i], "status");
+                char *st = kv_get(db, "qdata", keys[i], "status");
                 int match = (st != NULL) ? (strcmp(st, want_status) == 0)
                                          : (strcmp(want_status, "active") == 0);
                 free(st);
                 if (!match) continue;
-                cJSON *q = kv_to_question(keys[i], cfg->db);
+                cJSON *q = kv_to_question(keys[i], db);
                 if (q) cJSON_AddItemToArray(arr, q);
             }
             kv_free_str_array(keys);
@@ -1169,7 +1173,7 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
             char key[32];
             snprintf(key, sizeof(key), "%lld", id);
 
-            cJSON *question = kv_to_question(key, cfg->db);
+            cJSON *question = kv_to_question(key, db);
             if (question == NULL) {
                 return reply_json(conn, MHD_HTTP_NOT_FOUND,
                                   "{\"error\":\"question not found\"}");
@@ -1177,13 +1181,13 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
 
             /* 详情可见性：active 对所有登录角色可见；pending/rejected
              * 仅 teacher/admin 或提交人本人可见，否则按 404 处理（不泄露存在性）。 */
-            char *status = kv_get(cfg->db, "qdata", key, "status");
+            char *status = kv_get(db, "qdata", key, "status");
             int is_active = (status == NULL || strcmp(status, "active") == 0);
             int is_staff = (strcmp(s->role, "teacher") == 0 ||
                             strcmp(s->role, "admin") == 0);
             int is_owner = 0;
             if (!is_active && !is_staff) {
-                char *submitted = kv_get(cfg->db, "qdata", key, "submitted_by");
+                char *submitted = kv_get(db, "qdata", key, "submitted_by");
                 if (submitted != NULL) {
                     is_owner = (atoi(submitted) == s->user_id);
                     free(submitted);
@@ -1208,21 +1212,21 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
 
     if (strcmp(method, "POST") == 0 &&
         strcmp(url, "/api/v1/questions") == 0) {
-        return handle_question_create(conn, body, body_len, cfg, s);
+        return handle_question_create(conn, body, body_len, cfg, s, db);
     }
 
     if (is_review) {
-        return handle_question_review(conn, url, body, body_len, cfg, s);
+        return handle_question_review(conn, url, body, body_len, cfg, s, db);
     }
 
     if (strcmp(method, "PUT") == 0 &&
         strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_question_update(conn, url, body, body_len, cfg);
+        return handle_question_update(conn, url, body, body_len, cfg, db);
     }
 
     if (strcmp(method, "DELETE") == 0 &&
         strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_question_delete(conn, url, cfg);
+        return handle_question_delete(conn, url, cfg, db);
     }
 
     /* 其余方法 → 405 */
@@ -1368,8 +1372,8 @@ static int exam_readable_or_reply(struct MHD_Connection *conn, sqlite3 *db,
 /* 读取并返回 {"exam":{...}}。 */
 static enum MHD_Result respond_exam_detail(struct MHD_Connection *conn,
                                            int exam_id, const AppConfig *cfg,
-                                           unsigned int status) {
-    cJSON *detail = exam_detail_or_reply(conn, cfg->db, exam_id);
+                                           unsigned int status, sqlite3 *db) {
+    cJSON *detail = exam_detail_or_reply(conn, db, exam_id);
     if (detail == NULL) return MHD_YES;
     cJSON *resp = cJSON_CreateObject();
     if (resp == NULL || cJSON_AddItemToObject(resp, "exam", detail) == 0) {
@@ -1403,13 +1407,13 @@ static int exam_owner(struct MHD_Connection *conn, sqlite3 *db, int exam_id,
 static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id,
                                         const char *method, const char *body,
                                         size_t body_len, const AppConfig *cfg,
-                                        const Session *s) {
+                                        const SessionInfo *s, sqlite3 *db) {
     if (strcmp(method, "GET") == 0) {
         /* 存在性与可见性只看元数据：悬空引用不影响可见性判定，
          * 也不会让不可见角色（如 student 读 archived 卷）看到 500（§4.2）。 */
         int owner = 0;
         char exam_status[16];
-        ExamsError merr = exams_meta_get(cfg->db, exam_id, &owner, exam_status,
+        ExamsError merr = exams_meta_get(db, exam_id, &owner, exam_status,
                                          sizeof(exam_status));
         if (merr != EXAMS_OK) {
             return reply_exam_error(conn, exams_http_status(merr), exams_code_of(merr),
@@ -1424,7 +1428,7 @@ static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id
         if (!visible)
             return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND",
                                     "exam not found");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK, db);
     }
 
     /* 写操作：角色门槛先于资源存在性（student 一律 403）。 */
@@ -1435,11 +1439,11 @@ static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id
 
     if (strcmp(method, "DELETE") == 0) {
         int owner = 0;
-        if (!exam_owner(conn, cfg->db, exam_id, &owner)) return MHD_YES;
+        if (!exam_owner(conn, db, exam_id, &owner)) return MHD_YES;
         if (strcmp(s->role, "teacher") == 0 && owner != s->user_id)
             return reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                                     "不能操作他人的试卷");
-        ExamsError err = exams_delete(cfg->db, exam_id);
+        ExamsError err = exams_delete(db, exam_id);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "删除试卷失败");
@@ -1448,7 +1452,7 @@ static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id
 
     if (strcmp(method, "PUT") == 0) {
         int owner = 0;
-        if (!exam_owner(conn, cfg->db, exam_id, &owner)) return MHD_YES;
+        if (!exam_owner(conn, db, exam_id, &owner)) return MHD_YES;
         if (strcmp(s->role, "teacher") == 0 && owner != s->user_id)
             return reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                                     "不能操作他人的试卷");
@@ -1468,23 +1472,23 @@ static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id
             return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXAM_INVALID_REQUEST",
                                     "name/description 字段类型不正确");
         }
-        if (!exam_readable_or_reply(conn, cfg->db, exam_id)) {
+        if (!exam_readable_or_reply(conn, db, exam_id)) {
             cJSON_Delete(root);
             return MHD_YES;
         }
-        ExamsError err = exams_update_meta(cfg->db, exam_id,
+        ExamsError err = exams_update_meta(db, exam_id,
                                            name ? name->valuestring : NULL,
                                            desc ? desc->valuestring : NULL);
         cJSON_Delete(root);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "修改试卷失败");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK, db);
     }
 
     if (strcmp(method, "PATCH") == 0) {
         int owner = 0;
-        if (!exam_owner(conn, cfg->db, exam_id, &owner)) return MHD_YES;
+        if (!exam_owner(conn, db, exam_id, &owner)) return MHD_YES;
         if (strcmp(s->role, "teacher") == 0 && owner != s->user_id)
             return reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                                     "不能操作他人的试卷");
@@ -1497,16 +1501,16 @@ static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id
             return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXAM_INVALID_REQUEST",
                                     "status 字段类型不正确");
         }
-        if (!exam_readable_or_reply(conn, cfg->db, exam_id)) {
+        if (!exam_readable_or_reply(conn, db, exam_id)) {
             cJSON_Delete(root);
             return MHD_YES;
         }
-        ExamsError err = exams_set_status(cfg->db, exam_id, status->valuestring);
+        ExamsError err = exams_set_status(db, exam_id, status->valuestring);
         cJSON_Delete(root);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "切换状态失败");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK, db);
     }
 
     return reply_exam_not_allowed(conn, "GET, PUT, PATCH, DELETE");
@@ -1530,21 +1534,21 @@ static int parse_leading_id(const char *text, long long *out) {
 
 /* 校验当前会话是否为该试卷的写操作主体；不满足时已回复并返回 0。 */
 static int exam_writable(struct MHD_Connection *conn, const AppConfig *cfg,
-                         int exam_id, const Session *s) {
+                         int exam_id, const SessionInfo *s, sqlite3 *db) {
     if (strcmp(s->role, "teacher") != 0 && strcmp(s->role, "admin") != 0) {
         reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                          "仅教师或管理员可操作试卷");
         return 0;
     }
     int owner = 0;
-    if (!exam_owner(conn, cfg->db, exam_id, &owner)) return 0;
+    if (!exam_owner(conn, db, exam_id, &owner)) return 0;
     if (strcmp(s->role, "teacher") == 0 && owner != s->user_id) {
         reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                          "不能操作他人的试卷");
         return 0;
     }
     /* 编排类写操作都要能回读整卷：读不回来即拒绝写入，避免「已写入但 500」（§5）。 */
-    if (!exam_readable_or_reply(conn, cfg->db, exam_id)) return 0;
+    if (!exam_readable_or_reply(conn, db, exam_id)) return 0;
     return 1;
 }
 
@@ -1552,8 +1556,9 @@ static int exam_writable(struct MHD_Connection *conn, const AppConfig *cfg,
 static enum MHD_Result handle_exam_questions(struct MHD_Connection *conn,
                                              int exam_id, const char *method,
                                              const char *body, size_t body_len,
-                                             const AppConfig *cfg, const Session *s) {
-    if (!exam_writable(conn, cfg, exam_id, s)) return MHD_YES;
+                                             const AppConfig *cfg, const SessionInfo *s,
+                                             sqlite3 *db) {
+    if (!exam_writable(conn, cfg, exam_id, s, db)) return MHD_YES;
 
     if (strcmp(method, "PUT") == 0) {
         static const char *allowed[] = { "questions" };
@@ -1565,12 +1570,12 @@ static enum MHD_Result handle_exam_questions(struct MHD_Connection *conn,
             return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXAM_INVALID_REQUEST",
                                     "questions 必须为数组");
         }
-        ExamsError err = exams_set_questions(cfg->db, exam_id, questions);
+        ExamsError err = exams_set_questions(db, exam_id, questions);
         cJSON_Delete(root);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "更新题目编排失败");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK, db);
     }
 
     if (strcmp(method, "POST") == 0) {
@@ -1585,13 +1590,13 @@ static enum MHD_Result handle_exam_questions(struct MHD_Connection *conn,
             return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXAM_INVALID_REQUEST",
                                     "question_id/score 字段不正确");
         }
-        ExamsError err = exams_append_question(cfg->db, exam_id, qid->valueint,
+        ExamsError err = exams_append_question(db, exam_id, qid->valueint,
                                                score->valuedouble);
         cJSON_Delete(root);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "追加题目失败");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_CREATED);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_CREATED, db);
     }
 
     return reply_exam_not_allowed(conn, "PUT, POST");
@@ -1602,15 +1607,15 @@ static enum MHD_Result handle_exam_question_item(struct MHD_Connection *conn,
                                                  int exam_id, int qid,
                                                  const char *method,
                                                  const AppConfig *cfg,
-                                                 const Session *s) {
-    if (!exam_writable(conn, cfg, exam_id, s)) return MHD_YES;
+                                                 const SessionInfo *s, sqlite3 *db) {
+    if (!exam_writable(conn, cfg, exam_id, s, db)) return MHD_YES;
 
     if (strcmp(method, "DELETE") == 0) {
-        ExamsError err = exams_remove_question(cfg->db, exam_id, qid);
+        ExamsError err = exams_remove_question(db, exam_id, qid);
         if (err != EXAMS_OK)
             return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                     "移除题目失败");
-        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK);
+        return respond_exam_detail(conn, exam_id, cfg, MHD_HTTP_OK, db);
     }
     return reply_exam_not_allowed(conn, "DELETE");
 }
@@ -1753,10 +1758,11 @@ static enum MHD_Result reply_export_file(struct MHD_Connection *conn,
 }
 
 static enum MHD_Result respond_export_policy(struct MHD_Connection *conn,
-                                             const AppConfig *cfg, int exam_id) {
+                                             const AppConfig *cfg, int exam_id,
+                                             sqlite3 *db) {
     int allow_export = 1;
     int allow_answers = 1;
-    if (export_policy_get(cfg->db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
+    if (export_policy_get(db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
         return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                                 "EXPORT_STORE_FAILED", "读取导出策略失败");
     }
@@ -1794,7 +1800,7 @@ static enum MHD_Result respond_export_policy(struct MHD_Connection *conn,
 static enum MHD_Result handle_export_policy_put(struct MHD_Connection *conn,
                                                 int exam_id, const char *body,
                                                 size_t body_len,
-                                                const AppConfig *cfg) {
+                                                const AppConfig *cfg, sqlite3 *db) {
     (void)body_len;
     if (body == NULL || body[0] == '\0') {
         return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
@@ -1834,7 +1840,7 @@ static enum MHD_Result handle_export_policy_put(struct MHD_Connection *conn,
 
     int allow_export = 1;
     int allow_answers = 1;
-    if (export_policy_get(cfg->db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
+    if (export_policy_get(db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
         cJSON_Delete(root);
         return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                                 "EXPORT_STORE_FAILED", "读取导出策略失败");
@@ -1845,7 +1851,7 @@ static enum MHD_Result handle_export_policy_put(struct MHD_Connection *conn,
     if (answer_field != NULL) allow_answers = cJSON_IsTrue(answer_field) ? 1 : 0;
     cJSON_Delete(root);
 
-    ExportError err = export_policy_set(cfg->db, exam_id, allow_export, allow_answers);
+    ExportError err = export_policy_set(db, exam_id, allow_export, allow_answers);
     if (err != EXPORT_OK) {
         unsigned int status =
             (err == EXPORT_NOT_FOUND) ? MHD_HTTP_NOT_FOUND
@@ -1853,14 +1859,14 @@ static enum MHD_Result handle_export_policy_put(struct MHD_Connection *conn,
         return reply_exam_error(conn, status, export_error_code(err),
                                 "保存导出策略失败");
     }
-    return respond_export_policy(conn, cfg, exam_id);
+    return respond_export_policy(conn, cfg, exam_id, db);
 }
 
 static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
                                           int exam_id, const char *format,
                                           const cJSON *exam, int privileged,
                                           int allow_export, int allow_answers,
-                                          const AppConfig *cfg) {
+                                          const AppConfig *cfg, sqlite3 *db) {
     if (!export_format_supported(format)) {
         return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
                                 "EXPORT_UNSUPPORTED_FORMAT",
@@ -1894,7 +1900,7 @@ static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
     options.include_ai = requested_ai;
 
     ExportBuffer buffer = { NULL, 0 };
-    ExportError err = export_render(cfg->db, exam, format, &options, &buffer);
+    ExportError err = export_render(db, exam, format, &options, &buffer);
     if (err != EXPORT_OK) {
         unsigned int status;
         switch (err) {
@@ -1924,7 +1930,7 @@ static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
 static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *url,
                                       const char *method, const char *body,
                                       size_t body_len, const AppConfig *cfg,
-                                      const Session *s) {
+                                      const SessionInfo *s, sqlite3 *db) {
     char path[256];
     size_t path_len = 0;
     while (url[path_len] != '\0' && url[path_len] != '?') path_len++;
@@ -1960,7 +1966,7 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
 
     int owner = 0;
     char exam_status[16];
-    ExamsError meta_err = exams_meta_get(cfg->db, exam_id, &owner, exam_status,
+    ExamsError meta_err = exams_meta_get(db, exam_id, &owner, exam_status,
                                          sizeof(exam_status));
     if (meta_err == EXAMS_NOT_FOUND || meta_err == EXAMS_INVALID_REQUEST) {
         return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_NOT_FOUND",
@@ -1988,7 +1994,7 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
 
     int allow_export = 1;
     int allow_answers = 1;
-    if (export_policy_get(cfg->db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
+    if (export_policy_get(db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
         return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                                 "EXPORT_STORE_FAILED", "读取导出策略失败");
     }
@@ -1996,14 +2002,14 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
     enum MHD_Result ret;
     if (strcmp(rest, "/export-policy") == 0) {
         if (strcmp(method, "GET") == 0) {
-            ret = respond_export_policy(conn, cfg, exam_id);
+            ret = respond_export_policy(conn, cfg, exam_id, db);
         } else if (strcmp(method, "PUT") == 0) {
             if (!privileged) {
                 ret = reply_exam_error(conn, MHD_HTTP_FORBIDDEN,
                                        "EXPORT_FORBIDDEN",
                                        "仅试卷创建者或管理员可修改导出策略");
             } else {
-                ret = handle_export_policy_put(conn, exam_id, body, body_len, cfg);
+                ret = handle_export_policy_put(conn, exam_id, body, body_len, cfg, db);
             }
         } else {
             ret = reply_exam_not_allowed(conn, "GET, PUT");
@@ -2014,7 +2020,7 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
             ret = reply_exam_not_allowed(conn, "GET");
         } else {
             cJSON *exam = NULL;
-            ExamsError read_err = exams_get(cfg->db, exam_id, &exam);
+            ExamsError read_err = exams_get(db, exam_id, &exam);
             if (read_err == EXAMS_NOT_FOUND) {
                 ret = reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_NOT_FOUND",
                                        "exam not found");
@@ -2023,7 +2029,7 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
                                        "EXPORT_STORE_FAILED", "读取试卷失败");
             } else {
                 ret = handle_exam_export(conn, exam_id, rest + 8, exam, privileged,
-                                         allow_export, allow_answers, cfg);
+                                         allow_export, allow_answers, cfg, db);
                 cJSON_Delete(exam);
             }
         }
@@ -2037,20 +2043,21 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
 
 static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
-                                    size_t body_len, const AppConfig *cfg) {
+                                    size_t body_len, const AppConfig *cfg, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
         return reply_exam_error(conn, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
                                 "未登录或 token 已过期");
     }
+    SessionInfo *s = &s_info;
 
     /* 集合路径：/api/v1/exams */
     if (strcmp(url, "/api/v1/exams") == 0) {
         if (strcmp(method, "GET") == 0) {
             int count = 0;
             char **ids = NULL;
-            ExamsError err = exams_list(cfg->db, s->user_id, s->role, &count, &ids);
+            ExamsError err = exams_list(db, s->user_id, s->role, &count, &ids);
             if (err != EXAMS_OK) {
                 return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                         "试卷列表读取失败");
@@ -2062,7 +2069,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                 int id = 0;
                 if (kv_str_to_int(ids[i], &id) != 0 || id <= 0) { ok = 0; break; }
                 cJSON *detail = NULL;
-                ExamsError derr = exams_get(cfg->db, id, &detail);
+                ExamsError derr = exams_get(db, id, &detail);
                 if (derr != EXAMS_OK) {
                     /* 单卷存储异常（如悬空引用）只隔离该卷：不返回半截详情，
                      * 也不让整张列表 500（docs/exams.md §4.1、§11）。 */
@@ -2108,14 +2115,14 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                         "name/description 字段类型不正确");
             }
             int id = 0;
-            ExamsError err = exams_create(cfg->db, name->valuestring,
+            ExamsError err = exams_create(db, name->valuestring,
                                           desc ? desc->valuestring : NULL,
                                           s->user_id, &id);
             cJSON_Delete(root);
             if (err != EXAMS_OK)
                 return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                         "创建试卷失败");
-            return respond_exam_detail(conn, id, cfg, MHD_HTTP_CREATED);
+            return respond_exam_detail(conn, id, cfg, MHD_HTTP_CREATED, db);
         }
         return reply_exam_not_allowed(conn, "GET, POST");
     }
@@ -2126,7 +2133,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
         const char *query = strchr(after_prefix, '?');
         const char *export_hit = strstr(after_prefix, "/export");
         if (export_hit != NULL && (query == NULL || export_hit < query)) {
-            return handle_exports(conn, url, method, body, body_len, cfg, s);
+            return handle_exports(conn, url, method, body, body_len, cfg, s, db);
         }
     }
 
@@ -2149,7 +2156,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                         "exam not found");
             if (q[10] == '\0') {
                 return handle_exam_questions(conn, (int)exam_id, method, body,
-                                             body_len, cfg, s);
+                                             body_len, cfg, s, db);
             }
             const char *qid_start = q + 11; /* 跳过 "/questions/" */
             long long qid = 0;
@@ -2157,12 +2164,12 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                 return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND",
                                         "exam not found");
             return handle_exam_question_item(conn, (int)exam_id, (int)qid, method,
-                                             cfg, s);
+                                             cfg, s, db);
         }
         long long exam_id_plain = parse_path_id(conn, url, "/api/v1/exams/",
                                                 "{\"error\":\"exam not found\",\"code\":\"EXAM_NOT_FOUND\"}");
         if (exam_id_plain == 0) return MHD_YES;
-        return handle_exam_item(conn, (int)exam_id_plain, method, body, body_len, cfg, s);
+        return handle_exam_item(conn, (int)exam_id_plain, method, body, body_len, cfg, s, db);
     }
 
     return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND", "exam not found");
@@ -2208,14 +2215,16 @@ static enum MHD_Result chat_method_error(struct MHD_Connection *conn, const char
     return ret;
 }
 
-static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char *method, const AppConfig *cfg) {
+static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char *method, const AppConfig *cfg, sqlite3 *db) {
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *session = session_validate(extract_bearer_token(authorization));
-    if (session == NULL) return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+        return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo *session = &s_info;
     if (strcmp(method, "GET") != 0) return chat_method_error(conn, "GET");
     AiAccess access;
     time_t now = time(NULL);
-    if (now < 0 || ai_access_get(cfg->db, session->user_id, (sqlite3_int64)now, &access) != 0)
+    if (now < 0 || ai_access_get(db, session->user_id, (sqlite3_int64)now, &access) != 0)
         return chat_error(conn, 503, "AI_ACCESS_UNAVAILABLE", "AI 授权暂时无法核验，请稍后重试");
     cJSON *root = cJSON_CreateObject();
     cJSON *value = root != NULL ? cJSON_AddObjectToObject(root, "ai_access") : NULL;
@@ -2282,10 +2291,12 @@ static int chat_fields_valid(cJSON *root) {
 
 static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
-                                    size_t body_len, const AppConfig *cfg) {
+                                    size_t body_len, const AppConfig *cfg, sqlite3 *db) {
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *session = session_validate(extract_bearer_token(authorization));
-    if (session == NULL) return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+        return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo *session = &s_info;
     const int submit = strcmp(url, "/api/v1/chat") == 0;
     if ((submit && strcmp(method, "POST") != 0) ||
         (!submit && strcmp(method, "GET") != 0 && strcmp(method, "DELETE") != 0)) {
@@ -2299,7 +2310,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         if (!teacher_mode) {
         AiAccess entitlement;
         time_t now = time(NULL);
-        if (now < 0 || ai_access_get(cfg->db, session->user_id, (sqlite3_int64)now, &entitlement) != 0)
+        if (now < 0 || ai_access_get(db, session->user_id, (sqlite3_int64)now, &entitlement) != 0)
             return chat_error(conn, 503, "AI_ACCESS_UNAVAILABLE", "AI 授权暂时无法核验，请稍后重试");
         if (entitlement.status != AI_ACCESS_ACTIVE)
             return chat_error(conn, 403, ai_access_error_code(entitlement.status), "当前账号未获有效 AI 授权，请联系平台负责人");
@@ -2318,10 +2329,10 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         }
         int question_id = cJSON_GetObjectItemCaseSensitive(input, "question_id")->valueint;
         char key[32]; snprintf(key, sizeof(key), "%d", question_id);
-        if (cfg->db == NULL || access(cfg->db_path, R_OK) != 0) {
+        if (db == NULL || access(cfg->db_path, R_OK) != 0) {
             cJSON_Delete(input); return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
         }
-        cJSON *source = kv_to_question(key, cfg->db);
+        cJSON *source = kv_to_question(key, db);
         cJSON *status = source != NULL ? cJSON_GetObjectItemCaseSensitive(source, "status") : NULL;
         if (source == NULL || (cJSON_IsString(status) && strcmp(status->valuestring, "active") != 0)) {
             cJSON_Delete(source); cJSON_Delete(input);
@@ -2349,7 +2360,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         }
         if (valid && teacher_mode) {
             cJSON *access=NULL;
-            const char *code=teacher_api_resolve(cfg,session->user_id,session->role,question_id,1,&execution,&access);
+            const char *code=teacher_api_resolve(cfg,db,session->user_id,session->role,question_id,1,&execution,&access);
             if (code) {
                 cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
                 teacher_api_clear(&execution);
@@ -2379,7 +2390,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         teacher_api_clear_request(request);
         cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
         if (payload == NULL) {
-            if (teacher_api_refund(cfg->db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
+            if (teacher_api_refund(db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
             teacher_api_clear(&execution); return chat_error(conn,500,"INTERNAL_ERROR","题目读取失败");
         }
     } else {
@@ -2397,7 +2408,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         cJSON *code=cJSON_GetObjectItemCaseSensitive(answer,"code");
         int rejected=http_status==400 || http_status==404 || http_status==409 || http_status==413 || http_status==415 ||
             (http_status==503 && cJSON_IsString(code) && !strcmp(code->valuestring,"AI_BUSY"));
-        if (rejected && teacher_api_refund(cfg->db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
+        if (rejected && teacher_api_refund(db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
         cJSON_Delete(answer);
     }
     teacher_api_clear(&execution);
@@ -2473,10 +2484,11 @@ static enum MHD_Result serve_static(struct MHD_Connection *conn, const char *url
 
 enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
                                const char *method, const char *body,
-                               size_t body_len, const AppConfig *cfg) {
+                               size_t body_len, const AppConfig *cfg,
+                               sqlite3 *db /* 每请求独占连接，替换原 cfg.db（契约 §3.5） */) {
     if (!strcmp(url,"/api/v1/teacher/ai-api") ||
         (!strcmp(url,"/api/v1/ai/access") && cfg->ai_routing_mode && !strcmp(cfg->ai_routing_mode,"teacher")))
-        return teacher_api_route(conn,url,method,body,body_len,cfg);
+        return teacher_api_route(conn,url,method,body,body_len,cfg,db);
     /* GET /api/v1/health */
     if (strcmp(method, "GET") == 0 &&
         strncmp(url, "/api/v1/health", 14) == 0 &&
@@ -2487,19 +2499,19 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     /* POST /api/v1/auth/login */
     if (strcmp(method, "POST") == 0 &&
         strcmp(url, "/api/v1/auth/login") == 0) {
-        return handle_login(conn, body, body_len, cfg);
+        return handle_login(conn, body, body_len, cfg, db);
     }
 
     /* POST /api/v1/auth/register */
     if (strcmp(method, "POST") == 0 &&
         strcmp(url, "/api/v1/auth/register") == 0) {
-        return handle_register(conn, body, body_len, cfg);
+        return handle_register(conn, body, body_len, cfg, db);
     }
 
     /* POST /api/v1/admin/users：管理员创建账号（teacher/admin/student） */
     if (strcmp(method, "POST") == 0 &&
         strcmp(url, "/api/v1/admin/users") == 0) {
-        return handle_admin_create_user(conn, body, body_len, cfg);
+        return handle_admin_create_user(conn, body, body_len, cfg, db);
     }
 
     /* POST /api/v1/auth/logout */
@@ -2515,23 +2527,23 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     }
 
     /* GET /api/v1/ai/access：统一 AI 授权查询（来自 PR #14） */
-    if (strcmp(url, "/api/v1/ai/access") == 0) return handle_ai_access(conn, method, cfg);
+    if (strcmp(url, "/api/v1/ai/access") == 0) return handle_ai_access(conn, method, cfg, db);
 
     /* 题目接口：GET 列表/详情只读（非 active 详情按提交人/教师收口）；POST 新增开放给所有登录角色（学生进待审核）；PUT/DELETE 仅 teacher/admin；审核仅 teacher。 */
     if (strcmp(url, "/api/v1/questions") == 0 ||
         strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_questions(conn, url, method, body, body_len, cfg);
+        return handle_questions(conn, url, method, body, body_len, cfg, db);
     }
 
     if (strcmp(url, "/api/v1/chat") == 0 ||
         strncmp(url, "/api/v1/chat/", sizeof("/api/v1/chat/") - 1) == 0) {
-        return handle_chat(conn, url, method, body, body_len, cfg);
+        return handle_chat(conn, url, method, body, body_len, cfg, db);
     }
 
     /* 试卷接口：读、创建、元数据写、状态切换（F03） */
     if (strcmp(url, "/api/v1/exams") == 0 ||
         strncmp(url, "/api/v1/exams/", sizeof("/api/v1/exams/") - 1) == 0) {
-        return handle_exams(conn, url, method, body, body_len, cfg);
+        return handle_exams(conn, url, method, body, body_len, cfg, db);
     }
 
     /* 其他 /api/ 路径 → 404 */

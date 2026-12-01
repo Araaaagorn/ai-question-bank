@@ -11,6 +11,7 @@
 #include <microhttpd.h>
 
 #include "http_server.h"
+#include "db_pool.h"
 #include "routes.h"
 
 static volatile sig_atomic_t g_stop = 0;
@@ -28,6 +29,7 @@ typedef struct {
     size_t cap;
     int too_large;
     int responded;
+    sqlite3 *db; /* 每请求独占连接（T1-A）：分发前借用，完成回调统一归还 */
 } RequestCtx;
 
 static RequestCtx *ctx_create(void) {
@@ -73,6 +75,12 @@ static int ctx_append(RequestCtx *ctx, const char *data, size_t data_len) {
 static void request_completed(void *cls, struct MHD_Connection *conn, void **con_cls,
                                enum MHD_RequestTerminationCode termination) {
     (void)cls; (void)conn; (void)termination;
+    /* 连接中断路径同样会走到这里：借出的每请求连接在此统一归还（契约 §3.5）。 */
+    RequestCtx *ctx = (RequestCtx *)*con_cls;
+    if (ctx != NULL && ctx->db != NULL) {
+        db_release(ctx->db);
+        ctx->db = NULL;
+    }
     ctx_free(*con_cls); *con_cls = NULL;
 }
 
@@ -123,10 +131,26 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
         enum MHD_Result ret = MHD_queue_response(conn, 413, resp);
         MHD_destroy_response(resp); return ret;
     }
+    /* 每请求独占连接（T1-A）：分发前借用，完成回调统一归还（契约 §3.5）。
+     * 池耗尽超时返回 NULL → 503（背压，不排队无限等待）。 */
+    ctx->db = db_acquire();
+    if (ctx->db == NULL) {
+        const char *json =
+            "{\"error\":\"服务器繁忙，请稍后重试\",\"code\":\"SERVICE_BUSY\"}";
+        struct MHD_Response *resp = MHD_create_response_from_buffer(
+            strlen(json), (void *)json, MHD_RESPMEM_PERSISTENT);
+        if (resp == NULL) return MHD_NO;
+        MHD_add_response_header(resp, "Content-Type",
+                                "application/json; charset=utf-8");
+        MHD_add_response_header(resp, "Cache-Control", "no-store");
+        enum MHD_Result ret = MHD_queue_response(conn, 503, resp);
+        MHD_destroy_response(resp);
+        return ret;
+    }
     /* 请求体接收完毕，分发一次；包括断开连接在内的所有清理由完成回调处理。 */
     enum MHD_Result ret = route_dispatch(conn, url, method,
                                          ctx->body, ctx->len,
-                                         (const AppConfig *)cls);
+                                         (const AppConfig *)cls, ctx->db);
     return ret;
 }
 
