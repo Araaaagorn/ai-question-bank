@@ -6,7 +6,8 @@
 
 场景：
   static  轮流 GET /、/css/style.css、/js/api.js、/js/chat.js（T1-H 主指标）
-  health  GET /api/v1/health（验证代理链路无明显回退）
+  health  GET /api/v1/health——代理链路冒烟检查（默认并发 4，只验证
+          反代可用性与大致延迟，不是压测基准；需要负载观测请自行调大）
   rate    固定 120 个并发快速请求 /api/v1/health，统计 429 比例（T3-C 验证）
 
 用法：
@@ -110,12 +111,15 @@ def main():
     ap = argparse.ArgumentParser(description="T1-H/T3-C 压测与限流验证")
     ap.add_argument("--url", required=True, help="被测入口，如 http://127.0.0.1:8080")
     ap.add_argument("--scenario", choices=["static", "health", "rate"], default="static")
-    ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--concurrency", type=int, default=None)
     ap.add_argument("--duration", type=float, default=10.0)
     ap.add_argument("--requests", type=int, default=0, help=">0 时按请求数而非时长结束")
     ap.add_argument("--timeout", type=float, default=5.0)
     args = ap.parse_args()
 
+    # health 场景默认低并发（冒烟检查语义）；其余场景默认 16
+    if args.concurrency is None:
+        args.concurrency = 4 if args.scenario == "health" else 16
     if args.concurrency < 1:
         sys.exit("--concurrency 必须 >= 1")
 
