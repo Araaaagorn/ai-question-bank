@@ -23,6 +23,47 @@ int id_next(sqlite3 *db, const char *namespace, int *out_id) {
         return -1;
     }
 
+    /* 惰性初始化：首次为某 namespace 取号时，把计数器对齐到该表已有数据的
+     * 最大 ID，避免与种子账号（users id=1..3）、种子题目（qdata id=1..5）
+     * 等既有记录撞号。kv 表的 ID 有两种存放方式：
+     *   - qdata/edata：数字 key_name 即 ID；
+     *   - users：key_name 是用户名，ID 存在 value_name='id' 的 value 里。
+     * 用 UNION ALL 同时覆盖两种情况；表不存在时保持从 1 开始。 */
+    {
+        char *check = sqlite3_mprintf(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=%Q",
+            namespace);
+        if (check == NULL) return -1;
+        sqlite3_stmt *chk_st = NULL;
+        int exists = 0;
+        if (sqlite3_prepare_v2(db, check, -1, &chk_st, NULL) == SQLITE_OK &&
+            sqlite3_step(chk_st) == SQLITE_ROW &&
+            sqlite3_column_int(chk_st, 0) > 0) {
+            exists = 1;
+        }
+        sqlite3_finalize(chk_st);
+        sqlite3_free(check);
+
+        if (exists) {
+            char *init = sqlite3_mprintf(
+                "INSERT OR IGNORE INTO counters(name, value) "
+                "SELECT %Q, COALESCE((SELECT MAX(v) FROM ("
+                "  SELECT CAST(key_name AS INTEGER) AS v FROM %w"
+                "  UNION ALL"
+                "  SELECT CAST(value AS INTEGER) AS v FROM %w "
+                "  WHERE value_name = 'id'"
+                ")), 0)",
+                namespace, namespace, namespace);
+            if (init == NULL) return -1;
+            int rc = sqlite3_exec(db, init, NULL, NULL, &err);
+            sqlite3_free(init);
+            if (rc != SQLITE_OK) {
+                if (err) sqlite3_free(err);
+                return -1;
+            }
+        }
+    }
+
     const char *sql =
         "INSERT INTO counters(name, value) VALUES(?1, 1) "
         "ON CONFLICT(name) DO UPDATE SET value = value + 1 "
