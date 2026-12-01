@@ -204,7 +204,7 @@ const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, i
         (slot.exists && strcmp(slot.owner,owner))) return UNAVAILABLE;
     if (!slot.exists) return "AI_API_NOT_CONFIGURED";
     if (crypt(cfg,teacher,&slot,plain,0)) return CRYPTO_UNAVAILABLE;
-    const char *error=teacher_api_save(cfg,teacher,plain,slot.model,enabled);
+    const char *error=teacher_api_save(cfg,db,teacher,plain,slot.model,enabled);
     OPENSSL_cleanse(plain,sizeof(plain)); return error;
 }
 
