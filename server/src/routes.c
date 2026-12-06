@@ -115,6 +115,7 @@ static int validate_password(const char *pw) {
 static enum MHD_Result handle_register(struct MHD_Connection *conn,
                                        const char *body, size_t body_len,
                                        const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -258,6 +259,7 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
 static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
                                                 const char *body, size_t body_len,
                                                 const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
@@ -383,6 +385,7 @@ static enum MHD_Result handle_health(struct MHD_Connection *conn) {
 static enum MHD_Result handle_login(struct MHD_Connection *conn,
                                     const char *body, size_t body_len,
                                     const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -755,6 +758,7 @@ static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
                                               const char *body, size_t body_len,
                                               const AppConfig *cfg,
                                               const SessionInfo *s, sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -827,6 +831,7 @@ static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
                                               const char *url, const char *body,
                                               size_t body_len, const AppConfig *cfg,
                                               sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     long long id = parse_path_id(conn, url, "/api/v1/questions/",
                                  "{\"error\":\"question not found\"}");
@@ -931,6 +936,7 @@ static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
 static enum MHD_Result handle_question_delete(struct MHD_Connection *conn,
                                               const char *url,
                                               const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     long long id = parse_path_id(conn, url, "/api/v1/questions/",
                                  "{\"error\":\"question not found\"}");
     if (id == 0) return MHD_YES;
@@ -1016,6 +1022,7 @@ static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
                                               const char *url, const char *body,
                                               size_t body_len, const AppConfig *cfg,
                                               const SessionInfo *s, sqlite3 *db) {
+    (void)cfg;
     (void)body_len;
     long long id = parse_review_question_id(conn, url);
     if (id == 0) return MHD_YES;
@@ -1373,6 +1380,7 @@ static int exam_readable_or_reply(struct MHD_Connection *conn, sqlite3 *db,
 static enum MHD_Result respond_exam_detail(struct MHD_Connection *conn,
                                            int exam_id, const AppConfig *cfg,
                                            unsigned int status, sqlite3 *db) {
+    (void)cfg;
     cJSON *detail = exam_detail_or_reply(conn, db, exam_id);
     if (detail == NULL) return MHD_YES;
     cJSON *resp = cJSON_CreateObject();
@@ -1535,6 +1543,7 @@ static int parse_leading_id(const char *text, long long *out) {
 /* 校验当前会话是否为该试卷的写操作主体；不满足时已回复并返回 0。 */
 static int exam_writable(struct MHD_Connection *conn, const AppConfig *cfg,
                          int exam_id, const SessionInfo *s, sqlite3 *db) {
+    (void)cfg;
     if (strcmp(s->role, "teacher") != 0 && strcmp(s->role, "admin") != 0) {
         reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                          "仅教师或管理员可操作试卷");
@@ -1760,6 +1769,7 @@ static enum MHD_Result reply_export_file(struct MHD_Connection *conn,
 static enum MHD_Result respond_export_policy(struct MHD_Connection *conn,
                                              const AppConfig *cfg, int exam_id,
                                              sqlite3 *db) {
+    (void)cfg;
     int allow_export = 1;
     int allow_answers = 1;
     if (export_policy_get(db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
@@ -1867,6 +1877,7 @@ static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
                                           const cJSON *exam, int privileged,
                                           int allow_export, int allow_answers,
                                           const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     if (!export_format_supported(format)) {
         return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
                                 "EXPORT_UNSUPPORTED_FORMAT",
@@ -2216,6 +2227,7 @@ static enum MHD_Result chat_method_error(struct MHD_Connection *conn, const char
 }
 
 static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char *method, const AppConfig *cfg, sqlite3 *db) {
+    (void)cfg;
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
     if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)

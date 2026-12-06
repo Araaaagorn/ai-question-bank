@@ -160,6 +160,7 @@ static cJSON *metadata(const Slot *slot) {
     return object;
 }
 const char *teacher_api_metadata(const AppConfig *cfg, sqlite3 *db, int teacher, cJSON **out) {
+    (void)cfg;
     char owner[1024]; Slot slot; *out=NULL;
     if (identity(db,teacher,"teacher",owner) || load(db,teacher,&slot) ||
         (slot.exists && strcmp(slot.owner,owner))) return UNAVAILABLE;

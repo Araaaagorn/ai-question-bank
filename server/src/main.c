@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include <curl/curl.h>
 #include <sqlite3.h>
 
@@ -8,6 +9,7 @@
 #include "http_server.h"
 #include "kv_store.h"
 #include "ai_access.h"
+#include "ai_client.h"
 #include "teacher_api.h"
 #include "exams.h"
 
@@ -96,7 +98,16 @@ int main(void) {
         db_pool_close();
         return 1;
     }
+    unsigned int capacity = strcmp(cfg.mhd_mode, "thread_pool") == 0
+        ? (unsigned int)cfg.mhd_threads : cfg.mhd_connection_limit;
+    if (ai_client_init(capacity) != 0) {
+        fprintf(stderr, "✘ AI HTTP 连接池初始化失败\n");
+        curl_global_cleanup();
+        db_pool_close();
+        return 1;
+    }
     int ret = http_server_start(&cfg);
+    ai_client_close();
     curl_global_cleanup();
 
     db_pool_close();
