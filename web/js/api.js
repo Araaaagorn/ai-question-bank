@@ -337,7 +337,61 @@ const API = (() => {
   }
 
   function mockQuestions() {
-    return delay(300).then(() => ({ questions: MOCK_QUESTIONS.slice() }));
+    return delay(300).then(() => ({
+      /* 对齐 #28 契约：默认仅返回 active */
+      questions: MOCK_QUESTIONS.filter((q) => q.status !== 'pending' && q.status !== 'rejected').slice()
+    }));
+  }
+
+  function mockQuestionsByStatus(status) {
+    return delay(300).then(() => {
+      /* pending/rejected 仅 teacher/admin 可查（student 403），非法值 400 */
+      const user = getUser();
+      const role = user ? user.role : null;
+      if (role !== 'teacher' && role !== 'admin') {
+        const err = new Error('仅教师和管理员可查看审核队列');
+        err.status = 403;
+        throw err;
+      }
+      if (status !== 'pending' && status !== 'rejected' && status !== 'active') {
+        const err = new Error('status 仅支持 active/pending/rejected');
+        err.status = 400;
+        throw err;
+      }
+      return { questions: MOCK_QUESTIONS.filter((q) => (q.status || 'active') === status).slice() };
+    });
+  }
+
+  function mockReviewQuestion(id, action) {
+    return delay(300).then(() => {
+      /* 4745589 契约收口：POST /review 仅 teacher（admin 403——可看队列不可审） */
+      const user = getUser();
+      const role = user ? user.role : null;
+      if (role !== 'teacher') {
+        const err = new Error('仅教师可以审核题目');
+        err.status = 403;
+        throw err;
+      }
+      if (action !== 'approve' && action !== 'reject') {
+        const err = new Error('action 仅支持 approve 或 reject');
+        err.status = 400;
+        throw err;
+      }
+      const num = parseInt(id, 10);
+      const hit = MOCK_QUESTIONS.filter((q) => q.id === num)[0];
+      if (!hit) {
+        const err = new Error('question not found');
+        err.status = 404;
+        throw err;
+      }
+      if ((hit.status || 'active') !== 'pending') {
+        const err = new Error('该题目不在待审核状态');
+        err.status = 409;
+        throw err;
+      }
+      hit.status = action === 'approve' ? 'active' : 'rejected';
+      return { question: hit };
+    });
   }
 
   function mockQuestionDetail(id) {
@@ -394,8 +448,11 @@ const API = (() => {
 
   function mockCreateQuestion(payload) {
     return delay(300).then(() => {
-      ensureWritableRole();
+      /* #28 契约：POST 对任意登录角色开放——
+       * student 提交进待审核队列（pending），teacher/admin 直接生效（active）。 */
       validateQuestionPayload(payload);
+      const user = getUser();
+      const role = user ? user.role : 'student';
       const id = Math.max(...MOCK_QUESTIONS.map((q) => q.id), 0) + 1;
       const question = {
         id,
@@ -408,7 +465,8 @@ const API = (() => {
         analysis: payload.analysis || '',
         knowledge_points: Array.isArray(payload.knowledge_points)
           ? payload.knowledge_points.filter((k) => typeof k === 'string')
-          : []
+          : [],
+        status: role === 'student' ? 'pending' : 'active'
       };
       MOCK_QUESTIONS.push(question);
       return { question };
@@ -753,8 +811,24 @@ const API = (() => {
     },
 
     /** 获取题目列表 GET /questions */
-    questions() {
-      return withFallback(() => request('GET', '/questions'), mockQuestions);
+    questions(opts) {
+      const status = opts && opts.status;
+      if (status === undefined) {
+        return withFallback(() => request('GET', '/questions'), mockQuestions);
+      }
+      /* 审核队列：真实 403/400 不回退演示数据（见 withOfflineFallback 注释） */
+      return withOfflineFallback(
+        () => request('GET', '/questions?status=' + encodeURIComponent(status)),
+        () => mockQuestionsByStatus(status)
+      );
+    },
+
+    /** 审核题目 POST /questions/{id}/review（仅 teacher；仅 pending 可审） */
+    reviewQuestion(id, action) {
+      return withOfflineFallback(
+        () => request('POST', '/questions/' + id + '/review', { action: action }),
+        () => mockReviewQuestion(id, action)
+      );
     },
 
     /** 获取题目详情 GET /questions/{id} */
