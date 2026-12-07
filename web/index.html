@@ -273,6 +273,34 @@
         <button class="btn btn-sm btn-secondary" onclick="app.reloadExam()">重试</button>
       </div>
       <p id="examMeta" class="exam-meta"></p>
+
+      <!-- 导出（所有可浏览者；student 受策略约束，见 docs/export.md §3.3） -->
+      <div class="export-section" id="examExportSection">
+        <div class="export-bar">
+          <select id="examExportFormat" class="chat-mode-select" title="导出格式">
+            <option value="pdf">PDF</option>
+            <option value="markdown">Markdown</option>
+            <option value="latex">LaTeX</option>
+            <option value="docx">Word (docx)</option>
+          </select>
+          <label class="radio-label"><input type="checkbox" id="examExportOptions" checked /> 选项</label>
+          <label class="radio-label"><input type="checkbox" id="examExportAnswers" checked /> 答案</label>
+          <label class="radio-label"><input type="checkbox" id="examExportAnalysis" checked /> 解析</label>
+          <button class="btn btn-sm btn-primary" id="examExportBtn" onclick="ExamViewPage.export()">导出</button>
+        </div>
+        <p id="examExportMsg" class="form-hint hidden"></p>
+      </div>
+
+      <!-- 导出策略（仅试卷创建者与管理员，docs/export.md §4.2） -->
+      <div class="export-section hidden" id="examPolicySection">
+        <div class="export-bar">
+          <label class="radio-label"><input type="checkbox" id="examPolicyAllowExport" /> 允许非归属方导出</label>
+          <label class="radio-label"><input type="checkbox" id="examPolicyAllowAnswers" /> 允许非归属方带答案/解析</label>
+          <button class="btn btn-sm btn-secondary" id="examPolicySaveBtn" onclick="ExamViewPage.savePolicy()">保存策略</button>
+        </div>
+        <p id="examPolicyMsg" class="form-hint hidden"></p>
+      </div>
+
       <div id="examQuestions"></div>
     </div>
   </div>

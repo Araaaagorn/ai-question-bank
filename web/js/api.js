@@ -549,6 +549,18 @@ const API = (() => {
     return user ? user.role : null;
   }
 
+  /** 解析 Content-Disposition 的导出文件名：优先 filename*（RFC 5987），
+   *  兜底 ASCII filename（exam-{id}.{ext}）。 */
+  function parseExportFilename(disposition) {
+    if (!disposition) return null;
+    const star = /filename\*=(?:UTF-8|utf-8)''([^;]+)/.exec(disposition);
+    if (star) {
+      try { return decodeURIComponent(star[1]); } catch (e) { /* 编码异常则回退 */ }
+    }
+    const plain = /filename="([^"]+)"/.exec(disposition);
+    return plain ? plain[1] : null;
+  }
+
   function findExam(id) {
     const num = parseInt(id, 10);
     return MOCK_EXAMS.filter((item) => item.id === num)[0] || null;
@@ -569,6 +581,105 @@ const API = (() => {
     if (!exam) throw examError(404, 'EXAM_NOT_FOUND', '试卷不存在');
     if (exam.status === 'archived') throw examError(409, 'EXAM_ARCHIVED', '试卷已归档，不能编辑');
     return exam;
+  }
+
+  /* ── 导出与导出策略的离线演示 ──
+   * 契约：docs/export.md v1.0。mock 说明：pdf/docx 在离线演示中生成带正确
+   * 扩展名的纯文本占位（前端无渲染库），仅演示交互流程；markdown/latex
+   * 生成真实可读文本。策略对齐 §4：GET 可见者可读、PUT 仅归属方（创建者/admin）。 */
+
+  const EXPORT_FORMATS = { pdf: 'pdf', markdown: 'md', latex: 'tex', docx: 'docx' };
+  const MOCK_EXPORT_POLICIES = {}; /* exam id → {allow_export, allow_answers} */
+
+  function isExamOwner(exam) {
+    const user = getUser();
+    if (!user || !exam) return false;
+    return user.role === 'admin' || Number(exam.teacher_id) === Number(user.id);
+  }
+
+  function exportPolicyOf(exam) {
+    const saved = MOCK_EXPORT_POLICIES[exam.id];
+    return {
+      allow_export: saved ? saved.allow_export : true,
+      allow_answers: saved ? saved.allow_answers : true
+    };
+  }
+
+  function mockExportExam(id, format, opts) {
+    return delay(300).then(() => {
+      if (!EXPORT_FORMATS[format]) {
+        throw examError(400, 'EXPORT_UNSUPPORTED_FORMAT', '不支持的导出格式');
+      }
+      const exam = visibleExam(id);
+      const policy = exportPolicyOf(exam);
+      if (!isExamOwner(exam) && !policy.allow_export) {
+        throw examError(403, 'EXPORT_FORBIDDEN', '该试卷不允许导出');
+      }
+      /* allow_answers=false 时非归属方的 answers/analysis 被静默忽略（§3.3） */
+      const isOwner = isExamOwner(exam);
+      const withAnswers = opts.answers && (isOwner || policy.allow_answers);
+      const withAnalysis = opts.analysis && (isOwner || policy.allow_answers);
+      const lines = ['# ' + (exam.name || '试卷'), ''];
+      (exam.questions || []).forEach((entry, i) => {
+        const q = MOCK_QUESTIONS.filter((item) => item.id === entry.question_id)[0] || {};
+        lines.push((i + 1) + '. ' + (q.content || '（缺失题目）'));
+        if (opts.options && Array.isArray(q.options)) {
+          q.options.forEach((o) => lines.push('   - ' + o.label + '. ' + o.text));
+        }
+        if (withAnswers) lines.push('   答案：' + (q.answer || ''));
+        if (withAnalysis) lines.push('   解析：' + (q.analysis || ''));
+      });
+      const text = (format === 'pdf' || format === 'docx')
+        ? '【离线演示占位内容，真实文件由服务端渲染】\n\n' + lines.join('\n')
+        : lines.join('\n');
+      const ext = EXPORT_FORMATS[format];
+      return {
+        blob: new Blob([text], { type: 'text/plain' }),
+        filename: 'exam-' + exam.id + '.' + ext
+      };
+    });
+  }
+
+  function mockExportPolicy(id) {
+    return delay(200).then(() => {
+      const exam = visibleExam(id);
+      return {
+        export_policy: exportPolicyOf(exam),
+        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: false }
+      };
+    });
+  }
+
+  function mockUpdateExportPolicy(id, payload) {
+    return delay(250).then(() => {
+      const exam = findExam(id);
+      if (!exam) throw examError(404, 'EXPORT_NOT_FOUND', '试卷不存在');
+      if (!isExamOwner(exam)) {
+        throw examError(403, 'EXPORT_FORBIDDEN', '仅创建者与管理员可修改导出策略');
+      }
+      const keys = Object.keys(payload || {});
+      if (keys.length === 0) {
+        throw examError(400, 'EXPORT_INVALID_REQUEST', '至少提供一个策略字段');
+      }
+      for (const k of keys) {
+        if (k !== 'allow_export' && k !== 'allow_answers') {
+          throw examError(400, 'EXPORT_INVALID_REQUEST', '未知字段：' + k);
+        }
+        if (typeof payload[k] !== 'boolean') {
+          throw examError(400, 'EXPORT_INVALID_REQUEST', '策略字段必须为布尔值');
+        }
+      }
+      const current = exportPolicyOf(exam);
+      const next = {
+        allow_export: keys.includes('allow_export') ? payload.allow_export : current.allow_export,
+        allow_answers: keys.includes('allow_answers') ? payload.allow_answers : current.allow_answers
+      };
+      MOCK_EXPORT_POLICIES[exam.id] = next;
+      return {
+        export_policy: next,
+        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: false }
+      };
+    });
   }
 
   function inlineQuestions(exam) {
@@ -956,6 +1067,60 @@ const API = (() => {
       return withOfflineFallback(
         () => request('DELETE', '/exams/' + id),
         () => mockExamDelete(id)
+      );
+    },
+
+    /** 导出试卷 GET /exams/{id}/export/{format}，返回 {blob, filename} 供前端下载。
+     *  走独立 fetch（非 request()）：响应是文件而非 JSON；携带 token。
+     *  opts: { options, answers, analysis }（false 关闭，默认全开；ai 恒 0） */
+    exportExam(id, format, opts) {
+      const o = opts || {};
+      const enabled = (v) => v === false ? '0' : '1';
+      const query = 'options=' + enabled(o.options) +
+        '&answers=' + enabled(o.answers) +
+        '&analysis=' + enabled(o.analysis) +
+        '&ai=0'; /* AI 解答数据源未接入，恒不支持（docs/export.md §3.1） */
+      const url = BASE + '/exams/' + id + '/export/' + encodeURIComponent(format) + '?' + query;
+      return withOfflineFallback(
+        async () => {
+          const headers = {};
+          const token = getToken();
+          if (token) headers['Authorization'] = 'Bearer ' + token;
+          const res = await fetch(url, { headers });
+          if (!res.ok) {
+            let data = {};
+            try { data = await res.json(); } catch (e) { /* 非 JSON 错误体 */ }
+            const err = new Error(data.error || ('导出失败 (' + res.status + ')'));
+            err.status = res.status;
+            err.code = data.code;
+            throw err;
+          }
+          const blob = await res.blob();
+          const filename = parseExportFilename(res.headers.get('Content-Disposition')) ||
+            ('exam-' + id + '.' + (EXPORT_FORMATS[format] || 'bin'));
+          return { blob, filename };
+        },
+        () => mockExportExam(id, format, {
+          options: o.options !== false,
+          answers: o.answers !== false,
+          analysis: o.analysis !== false
+        })
+      );
+    },
+
+    /** 读取导出策略 GET /exams/{id}/export-policy（有可见性者可读） */
+    exportPolicy(id) {
+      return withOfflineFallback(
+        () => request('GET', '/exams/' + id + '/export-policy'),
+        () => mockExportPolicy(id)
+      );
+    },
+
+    /** 更新导出策略 PUT /exams/{id}/export-policy（仅创建者/管理员） */
+    updateExportPolicy(id, payload) {
+      return withOfflineFallback(
+        () => request('PUT', '/exams/' + id + '/export-policy', payload),
+        () => mockUpdateExportPolicy(id, payload)
       );
     },
 
