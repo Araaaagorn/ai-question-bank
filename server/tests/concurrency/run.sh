@@ -8,7 +8,7 @@ BIN="/tmp/aqb_concurrency_unit_$$"
 
 gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread \
     tests/concurrency/case_unit.c \
-    src/db.c src/exams.c src/teacher_api.c src/kv_store.c src/auth.c third_party/cJSON.c \
+    src/db.c src/exams.c src/ids.c src/teacher_api.c src/kv_store.c src/auth.c third_party/cJSON.c \
     -lsqlite3 -lcrypto -lm -o "$BIN"
 
 "$BIN"

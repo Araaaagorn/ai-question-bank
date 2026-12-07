@@ -24,6 +24,7 @@
 #include "config.h"
 #include "db.h"
 #include "kv_store.h"
+#include "ids.h"
 #include "exams.h"
 #include "export.h"
 #include "routes.h"
@@ -217,8 +218,12 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
         db_name = json_get_string(u_root, "name");
     }
 
-    const char *token = session_create(user_id, db_role ? db_role : "student",
-                                       db_name ? db_name : username);
+    char token_buf[SESSION_TOKEN_LEN + 1];
+    const char *token = NULL;
+    if (session_create(user_id, db_role ? db_role : "student",
+                       db_name ? db_name : username,
+                       token_buf, sizeof(token_buf)) == 0)
+        token = token_buf;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -255,9 +260,10 @@ static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
                                                 const AppConfig *cfg) {
     (void)body_len;
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL)
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0)
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
+    SessionInfo *s = &s_info;
     if (strcmp(s->role, "admin") != 0)
         return reply_error(conn, MHD_HTTP_FORBIDDEN, "仅管理员可执行此操作");
 
@@ -440,7 +446,11 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
         name = json_get_string(u_root, "name");
     }
 
-    const char *token = session_create(user_id, role ? role : "", name ? name : "");
+    char token_buf[SESSION_TOKEN_LEN + 1];
+    const char *token = NULL;
+    if (session_create(user_id, role ? role : "", name ? name : "",
+                       token_buf, sizeof(token_buf)) == 0)
+        token = token_buf;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -489,10 +499,11 @@ static enum MHD_Result handle_me(struct MHD_Connection *conn) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
                                                      "Authorization");
     const char *token = extract_bearer_token(auth);
-    Session *s = session_validate(token);
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(token, &s_info) != 0) {
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
     }
+    SessionInfo *s = &s_info;
 
     cJSON *resp = cJSON_CreateObject();
     cJSON *user_obj = cJSON_CreateObject();
@@ -589,19 +600,10 @@ static long long parse_path_id(struct MHD_Connection *conn, const char *url,
     return id;
 }
 
-/* 计算下一个题目 id：扫描 qdata 现有 key 中的最大数字 id + 1。失败返回 -1。 */
+/* 计算下一个题目 id：由 counters 表原子自增（并发安全）。失败返回 -1。 */
 static int next_question_id(sqlite3 *db) {
-    int count = 0;
-    char **keys = kv_list_keys(db, "qdata", &count);
-    if (keys == NULL) return -1;
-
-    int max_id = 0;
-    for (int i = 0; i < count; i++) {
-        int id = 0;
-        if (kv_str_to_int(keys[i], &id) == 0 && id > max_id) max_id = id;
-    }
-    kv_free_str_array(keys);
-    return max_id + 1;
+    int id = 0;
+    return id_next(db, "qdata", &id) == 0 ? id : -1;
 }
 
 /* 从已解析的请求体中校验并提取题目字段。
@@ -752,7 +754,7 @@ static void free_question_fields(char *content, char *type, char *answer,
 static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
                                               const char *body, size_t body_len,
                                               const AppConfig *cfg,
-                                              const Session *s) {
+                                              const SessionInfo *s) {
     (void)body_len;
     if (body == NULL || body[0] == '\0')
         return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
@@ -1012,7 +1014,7 @@ static long long parse_review_question_id(struct MHD_Connection *conn,
 static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
                                               const char *url, const char *body,
                                               size_t body_len, const AppConfig *cfg,
-                                              const Session *s) {
+                                              const SessionInfo *s) {
     (void)body_len;
     long long id = parse_review_question_id(conn, url);
     if (id == 0) return MHD_YES;
@@ -1088,11 +1090,12 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
                                         const char *body, size_t body_len,
                                         const AppConfig *cfg) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
         return reply_json(conn, MHD_HTTP_UNAUTHORIZED,
                           "{\"error\":\"未登录或 token 已过期\"}");
     }
+    SessionInfo *s = &s_info;
 
     /* PUT/DELETE 仅教师/管理员；审核仅教师；POST 新增对任意登录角色开放。 */
     const int is_review = (strcmp(method, "POST") == 0 &&
@@ -1403,7 +1406,7 @@ static int exam_owner(struct MHD_Connection *conn, sqlite3 *db, int exam_id,
 static enum MHD_Result handle_exam_item(struct MHD_Connection *conn, int exam_id,
                                         const char *method, const char *body,
                                         size_t body_len, const AppConfig *cfg,
-                                        const Session *s) {
+                                        const SessionInfo *s) {
     if (strcmp(method, "GET") == 0) {
         /* 存在性与可见性只看元数据：悬空引用不影响可见性判定，
          * 也不会让不可见角色（如 student 读 archived 卷）看到 500（§4.2）。 */
@@ -1530,7 +1533,7 @@ static int parse_leading_id(const char *text, long long *out) {
 
 /* 校验当前会话是否为该试卷的写操作主体；不满足时已回复并返回 0。 */
 static int exam_writable(struct MHD_Connection *conn, const AppConfig *cfg,
-                         int exam_id, const Session *s) {
+                         int exam_id, const SessionInfo *s) {
     if (strcmp(s->role, "teacher") != 0 && strcmp(s->role, "admin") != 0) {
         reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXAM_FORBIDDEN",
                          "仅教师或管理员可操作试卷");
@@ -1552,7 +1555,7 @@ static int exam_writable(struct MHD_Connection *conn, const AppConfig *cfg,
 static enum MHD_Result handle_exam_questions(struct MHD_Connection *conn,
                                              int exam_id, const char *method,
                                              const char *body, size_t body_len,
-                                             const AppConfig *cfg, const Session *s) {
+                                             const AppConfig *cfg, const SessionInfo *s) {
     if (!exam_writable(conn, cfg, exam_id, s)) return MHD_YES;
 
     if (strcmp(method, "PUT") == 0) {
@@ -1602,7 +1605,7 @@ static enum MHD_Result handle_exam_question_item(struct MHD_Connection *conn,
                                                  int exam_id, int qid,
                                                  const char *method,
                                                  const AppConfig *cfg,
-                                                 const Session *s) {
+                                                 const SessionInfo *s) {
     if (!exam_writable(conn, cfg, exam_id, s)) return MHD_YES;
 
     if (strcmp(method, "DELETE") == 0) {
@@ -1924,7 +1927,7 @@ static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
 static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *url,
                                       const char *method, const char *body,
                                       size_t body_len, const AppConfig *cfg,
-                                      const Session *s) {
+                                      const SessionInfo *s) {
     char path[256];
     size_t path_len = 0;
     while (url[path_len] != '\0' && url[path_len] != '?') path_len++;
@@ -2039,11 +2042,12 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                     const char *method, const char *body,
                                     size_t body_len, const AppConfig *cfg) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *s = session_validate(extract_bearer_token(auth));
-    if (s == NULL) {
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
         return reply_exam_error(conn, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
                                 "未登录或 token 已过期");
     }
+    SessionInfo *s = &s_info;
 
     /* 集合路径：/api/v1/exams */
     if (strcmp(url, "/api/v1/exams") == 0) {
@@ -2210,8 +2214,10 @@ static enum MHD_Result chat_method_error(struct MHD_Connection *conn, const char
 
 static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char *method, const AppConfig *cfg) {
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *session = session_validate(extract_bearer_token(authorization));
-    if (session == NULL) return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+        return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo *session = &s_info;
     if (strcmp(method, "GET") != 0) return chat_method_error(conn, "GET");
     AiAccess access;
     time_t now = time(NULL);
@@ -2284,8 +2290,10 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
                                     size_t body_len, const AppConfig *cfg) {
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    Session *session = session_validate(extract_bearer_token(authorization));
-    if (session == NULL) return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+        return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    SessionInfo *session = &s_info;
     const int submit = strcmp(url, "/api/v1/chat") == 0;
     if ((submit && strcmp(method, "POST") != 0) ||
         (!submit && strcmp(method, "GET") != 0 && strcmp(method, "DELETE") != 0)) {

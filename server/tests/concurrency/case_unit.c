@@ -273,10 +273,10 @@ static void *session_worker(void *arg) {
     intptr_t tid = (intptr_t)arg;
     pthread_barrier_wait(&g_bar);
     for (int m = 0; m < SESS_PER_THREAD; m++) {
-        const char *tok = session_create(1000 + (int)tid, "student", "n");
-        if (tok) {
-            strncpy(g_tokens[tid][m], tok, SESSION_TOKEN_LEN);
-            g_tokens[tid][m][SESSION_TOKEN_LEN] = '\0';
+        char tok[SESSION_TOKEN_LEN + 1];
+        if (session_create(1000 + (int)tid, "student", "n",
+                           tok, sizeof(tok)) == 0) {
+            memcpy(g_tokens[tid][m], tok, sizeof(tok));
         } else {
             g_tokens[tid][m][0] = '\0';
         }
@@ -309,8 +309,10 @@ static int test_session_race(void) {
         }
     }
     int valid = 0;
-    for (int k = 0; k < nuniq; k++)
-        if (session_validate(uniq[k]) != NULL) valid++;
+    for (int k = 0; k < nuniq; k++) {
+        SessionInfo info;
+        if (session_lookup(uniq[k], &info) == 0) valid++;
+    }
 
     int expected = SESS_THREADS * SESS_PER_THREAD;
     int ok = (valid == expected);

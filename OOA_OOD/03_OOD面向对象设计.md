@@ -422,7 +422,7 @@ d）关联：无（瞬时对象，不作长期持有）。e）泛化：无。f�
 | 操作名 | 主动性 | 多态性 | 解释 | 约束条件及其他 |
 | --- | --- | --- | --- | --- |
 | session_create(userId, role, name) | 无 | 无 | = OOA“创建会话” | 每 16 次创建触发一次清理；槽位耗尽且清理后仍不足或随机源失败则返回空；令牌碰撞重试 ≤5 次 |
-| session_validate(token) | 无 | 无 | = OOA“校验会话” | 过期即置无效并返回空 |
+| session_lookup(token, out) | 无 | 无 | = OOA“校验会话” | 过期即置无效并返回 -1 |
 | session_destroy(token) | 无 | 无 | = OOA“销毁会话” | 令牌无效时静默成功 |
 | extract_bearer_token(header) | 无 | 无 | 从 Authorization 头提取令牌 | 大小写不敏感匹配 `Bearer `；不分配内存。**属实现条件相关操作，故只在 OOD 出现**（第10讲 p14） |
 | session_cleanup()（私有） | 无 | 无 | = OOA“清理过期会话” | 由 session_create 按计数触发，非独立定时器 |
@@ -961,8 +961,8 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 46 | reply_json(202, 任务受理视图) | 接收 | 返回消息 | 无 | 否 | ch : 对话代理控制器 ChatProxyController | rd : 路由分发器 RouteDispatcher |
 | **ch : 对话代理控制器 ChatProxyController** |  |  |  |  |  |  |  |
 | 1 | handle_chat(conn, url, method, body, cfg) | 接收 | 同步调用 | 2 | 否 | rd : 路由分发器 RouteDispatcher | ch : 对话代理控制器 ChatProxyController |
-| 2 | session_validate(extract_bearer_token(header)) | 发送 | 同步调用 | 3 | 否 | ch : 对话代理控制器 ChatProxyController | sm : 会话管理 SessionManager |
-| 3 | Session* 或 NULL | 接收 | 返回消息 | 4 | 否 | sm : 会话管理 SessionManager | ch : 对话代理控制器 ChatProxyController |
+| 2 | session_lookup(extract_bearer_token(header)) | 发送 | 同步调用 | 3 | 否 | ch : 对话代理控制器 ChatProxyController | sm : 会话管理 SessionManager |
+| 3 | SessionInfo（值拷贝）或 -1 | 接收 | 返回消息 | 4 | 否 | sm : 会话管理 SessionManager | ch : 对话代理控制器 ChatProxyController |
 | 4 | 401 UNAUTHORIZED（终止） | 发送 | 返回消息 | 无 | 否 | ch : 对话代理控制器 ChatProxyController | rd : 路由分发器 RouteDispatcher |
 | 5 | Content-Type 检查 + chat_fields_valid() （字段白名单 / 长度 ≤4000 / mode 枚举 / review 与 student_answer 互斥） | 发送 | 自消息（同步调用） | 6 | 是 | ch : 对话代理控制器 ChatProxyController | ch : 对话代理控制器 ChatProxyController |
 | 6 | kv_to_question(key, db) | 发送 | 同步调用 | 7 | 否 | ch : 对话代理控制器 ChatProxyController | kv : KV存储层 KvStore |
@@ -980,8 +980,8 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 45 | OPENSSL_cleanse(payload) 擦除明文 Key；teacher_api_clear(exec) | 发送 | 自消息（同步调用） | 46 | 是 | ch : 对话代理控制器 ChatProxyController | ch : 对话代理控制器 ChatProxyController |
 | 46 | reply_json(202, 任务受理视图) | 发送 | 返回消息 | 无 | 否 | ch : 对话代理控制器 ChatProxyController | rd : 路由分发器 RouteDispatcher |
 | **sm : 会话管理 SessionManager** |  |  |  |  |  |  |  |
-| 2 | session_validate(extract_bearer_token(header)) | 接收 | 同步调用 | 3 | 否 | ch : 对话代理控制器 ChatProxyController | sm : 会话管理 SessionManager |
-| 3 | Session* 或 NULL | 发送 | 返回消息 | 4 | 否 | sm : 会话管理 SessionManager | ch : 对话代理控制器 ChatProxyController |
+| 2 | session_lookup(extract_bearer_token(header)) | 接收 | 同步调用 | 3 | 否 | ch : 对话代理控制器 ChatProxyController | sm : 会话管理 SessionManager |
+| 3 | SessionInfo（值拷贝）或 -1 | 发送 | 返回消息 | 4 | 否 | sm : 会话管理 SessionManager | ch : 对话代理控制器 ChatProxyController |
 | **kv : KV存储层 KvStore** |  |  |  |  |  |  |  |
 | 6 | kv_to_question(key, db) | 接收 | 同步调用 | 7 | 否 | ch : 对话代理控制器 ChatProxyController | kv : KV存储层 KvStore |
 | 7 | SELECT key_name, value_name, value FROM qdata WHERE key_name = ? | 发送 | 同步调用 | 8 | 否 | kv : KV存储层 KvStore | db : SQLite |
@@ -1222,7 +1222,7 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 43 | 展示删除结果 | 发送 | 返回消息 | 无 | 否 | rd : 路由分发器 RouteDispatcher | 教师 (或管理员) |
 | **qc : 题目控制器 QuestionController** |  |  |  |  |  |  |  |
 | 2 | handle_questions(conn, url, method, body, cfg) | 接收 | 同步调用 | 3 | 否 | rd : 路由分发器 RouteDispatcher | qc : 题目控制器 QuestionController |
-| 3 | session_validate(extract_bearer_token(header)) | 发送 | 同步调用 | 4 | 否 | qc : 题目控制器 QuestionController | sm : 会话管理 SessionManager |
+| 3 | session_lookup(extract_bearer_token(header)) | 发送 | 同步调用 | 4 | 否 | qc : 题目控制器 QuestionController | sm : 会话管理 SessionManager |
 | 4 | 会话（含角色）或空 | 接收 | 返回消息 | 5 | 否 | sm : 会话管理 SessionManager | qc : 题目控制器 QuestionController |
 | 5 | 401 未登录或令牌已过期 | 发送 | 返回消息 | 23 | 否 | qc : 题目控制器 QuestionController | rd : 路由分发器 RouteDispatcher |
 | 6 | 写操作角色检查：角色 ∈ {teacher, admin} | 发送 | 自消息（同步调用） | 7 | 是 | qc : 题目控制器 QuestionController | qc : 题目控制器 QuestionController |
@@ -1251,7 +1251,7 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 41 | 删除结果 | 接收 | 返回消息 | 42 | 否 | kv : KV存储层 KvStore | qc : 题目控制器 QuestionController |
 | 42 | 200 {status:"ok"} | 发送 | 返回消息 | 43 | 否 | qc : 题目控制器 QuestionController | rd : 路由分发器 RouteDispatcher |
 | **sm : 会话管理 SessionManager** |  |  |  |  |  |  |  |
-| 3 | session_validate(extract_bearer_token(header)) | 接收 | 同步调用 | 4 | 否 | qc : 题目控制器 QuestionController | sm : 会话管理 SessionManager |
+| 3 | session_lookup(extract_bearer_token(header)) | 接收 | 同步调用 | 4 | 否 | qc : 题目控制器 QuestionController | sm : 会话管理 SessionManager |
 | 4 | 会话（含角色）或空 | 发送 | 返回消息 | 5 | 否 | sm : 会话管理 SessionManager | qc : 题目控制器 QuestionController |
 | **kv : KV存储层 KvStore** |  |  |  |  |  |  |  |
 | 10 | kv_list_keys(db, "qdata")（next_question_id：取最大数字标识 + 1） | 接收 | 同步调用 | 11 | 否 | qc : 题目控制器 QuestionController | kv : KV存储层 KvStore |
@@ -1352,13 +1352,13 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 71 | 脱敏配置对象 | 发送 | 返回消息 | 72 | 否 | api : API客户端封装 API | tap : 教师API配置页 TeacherApiPage |
 | **tar : 教师API路由 TeacherApiRoutes** |  |  |  |  |  |  |  |
 | 5 | GET /api/v1/teacher/ai-api（Bearer 令牌） | 接收 | 同步调用 | 6 | 否 | api : API客户端封装 API | tar : 教师API路由 TeacherApiRoutes |
-| 6 | session_validate(extract_bearer_token(header)) | 发送 | 同步调用 | 7 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 6 | session_lookup(extract_bearer_token(header)) | 发送 | 同步调用 | 7 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 7 | 会话（含角色）或空 | 接收 | 返回消息 | 8 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
 | 8 | teacher_api_metadata(cfg, teacher_id) | 发送 | 同步调用 | 9 | 否 | tar : 教师API路由 TeacherApiRoutes | ts : 教师API服务 TeacherApiService |
 | 9 | {configured, enabled, provider:"deepseek", model, masked_key, version, updated_at} | 接收 | 返回消息 | 10 | 否 | ts : 教师API服务 TeacherApiService | tar : 教师API路由 TeacherApiRoutes |
 | 10 | 200 {"api":{...}}（绝不回显完整密钥或密文） | 发送 | 返回消息 | 11 | 否 | tar : 教师API路由 TeacherApiRoutes | api : API客户端封装 API |
 | 17 | PUT /api/v1/teacher/ai-api（Bearer 令牌） | 接收 | 同步调用 | 18 | 否 | api : API客户端封装 API | tar : 教师API路由 TeacherApiRoutes |
-| 18 | session_validate(extract_bearer_token(header)) | 发送 | 同步调用 | 19 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 18 | session_lookup(extract_bearer_token(header)) | 发送 | 同步调用 | 19 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 19 | 会话（含角色）或空 | 接收 | 返回消息 | 20 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
 | 20 | 401 UNAUTHORIZED | 发送 | 返回消息 | 21 | 否 | tar : 教师API路由 TeacherApiRoutes | api : API客户端封装 API |
 | 23 | 403 TEACHER_REQUIRED（仅教师可配置本人接口） | 发送 | 返回消息 | 24 | 否 | tar : 教师API路由 TeacherApiRoutes | api : API客户端封装 API |
@@ -1371,7 +1371,7 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 45 | 脱敏配置 | 接收 | 返回消息 | 46 | 否 | ts : 教师API服务 TeacherApiService | tar : 教师API路由 TeacherApiRoutes |
 | 46 | 200 {"api":{...}} | 发送 | 返回消息 | 47 | 否 | tar : 教师API路由 TeacherApiRoutes | api : API客户端封装 API |
 | 53 | PATCH（字段白名单仅 enabled，Bearer 令牌） | 接收 | 同步调用 | 54 | 否 | api : API客户端封装 API | tar : 教师API路由 TeacherApiRoutes |
-| 54 | session_validate(...) | 发送 | 同步调用 | 55 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 54 | session_lookup(...) | 发送 | 同步调用 | 55 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 55 | 会话（角色必须为 teacher） | 接收 | 返回消息 | 56 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
 | 56 | teacher_api_toggle(cfg, teacher_id, enabled) | 发送 | 同步调用 | 57 | 否 | tar : 教师API路由 TeacherApiRoutes | ts : 教师API服务 TeacherApiService |
 | 57 | AI_API_NOT_CONFIGURED | 接收 | 返回消息 | 58 | 否 | ts : 教师API服务 TeacherApiService | tar : 教师API路由 TeacherApiRoutes |
@@ -1381,11 +1381,11 @@ TeacherApiService / AiAccessService）统一负责所有对象的存储与检索
 | 69 | 脱敏配置 | 接收 | 返回消息 | 70 | 否 | ts : 教师API服务 TeacherApiService | tar : 教师API路由 TeacherApiRoutes |
 | 70 | 200 {"api":{...}} | 发送 | 返回消息 | 71 | 否 | tar : 教师API路由 TeacherApiRoutes | api : API客户端封装 API |
 | **sm : 会话管理 SessionManager** |  |  |  |  |  |  |  |
-| 6 | session_validate(extract_bearer_token(header)) | 接收 | 同步调用 | 7 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 6 | session_lookup(extract_bearer_token(header)) | 接收 | 同步调用 | 7 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 7 | 会话（含角色）或空 | 发送 | 返回消息 | 8 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
-| 18 | session_validate(extract_bearer_token(header)) | 接收 | 同步调用 | 19 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 18 | session_lookup(extract_bearer_token(header)) | 接收 | 同步调用 | 19 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 19 | 会话（含角色）或空 | 发送 | 返回消息 | 20 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
-| 54 | session_validate(...) | 接收 | 同步调用 | 55 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
+| 54 | session_lookup(...) | 接收 | 同步调用 | 55 | 否 | tar : 教师API路由 TeacherApiRoutes | sm : 会话管理 SessionManager |
 | 55 | 会话（角色必须为 teacher） | 发送 | 返回消息 | 56 | 否 | sm : 会话管理 SessionManager | tar : 教师API路由 TeacherApiRoutes |
 | **ts : 教师API服务 TeacherApiService** |  |  |  |  |  |  |  |
 | 8 | teacher_api_metadata(cfg, teacher_id) | 接收 | 同步调用 | 9 | 否 | tar : 教师API路由 TeacherApiRoutes | ts : 教师API服务 TeacherApiService |
