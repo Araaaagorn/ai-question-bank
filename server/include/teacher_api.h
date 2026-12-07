@@ -12,11 +12,11 @@ typedef struct {
 } TeacherExecution;
 
 int teacher_api_init(sqlite3 *db);
-/* NULL成功，否则稳定错误code；共享main连接，无额外C数据库连接。 */
-const char *teacher_api_metadata(const AppConfig *cfg, int teacher, cJSON **out);
-const char *teacher_api_save(const AppConfig *cfg, int teacher, const char *key, const char *model, int enabled);
-const char *teacher_api_toggle(const AppConfig *cfg, int teacher, int enabled);
-const char *teacher_api_resolve(const AppConfig *cfg, int user, const char *role, int question,
+/* NULL成功，否则稳定错误code；db 为调用方传入的独占连接（T1-A），无额外C数据库连接。 */
+const char *teacher_api_metadata(const AppConfig *cfg, sqlite3 *db, int teacher, cJSON **out);
+const char *teacher_api_save(const AppConfig *cfg, sqlite3 *db, int teacher, const char *key, const char *model, int enabled);
+const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, int enabled);
+const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access);
 int teacher_api_refund(sqlite3 *db, sqlite3_int64 charge_id);
 void teacher_api_clear(TeacherExecution *execution);

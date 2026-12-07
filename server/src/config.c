@@ -6,6 +6,7 @@
 #include <errno.h>
 
 #include "config.h"
+#include "concurrency.h"
 
 /* 从 server/ 工作目录自动加载 .env 文件（若存在），
  * 不覆盖已有环境变量（setenv overwrite=0）。
@@ -67,6 +68,26 @@ invalid:
     return fallback;
 }
 
+/* 整数环境变量：只接受纯数字，越界/非法回退默认并只记日志（契约 §2.5 D5）。 */
+static int env_int_range(const char *key, int fallback, int min, int max) {
+    const char *value = getenv(key);
+    if (value == NULL || value[0] == '\0') return fallback;
+    for (const char *p = value; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') goto invalid;
+    }
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(value, &end, 10);
+    if (errno == 0 && end != NULL && *end == '\0' &&
+        parsed >= (long)min && parsed <= (long)max) {
+        return (int)parsed;
+    }
+invalid:
+    fprintf(stderr, "[config] invalid %s; using default %d (allowed %d-%d)\n",
+            key, fallback, min, max);
+    return fallback;
+}
+
 AppConfig config_load(void) {
     const char *skip_env = getenv("AQB_SKIP_ENV_FILE");
     if (skip_env == NULL || strcmp(skip_env, "1") != 0) load_env_file();
@@ -89,5 +110,28 @@ AppConfig config_load(void) {
     errno=0; char *limit_end=NULL; long daily=strtol(limit,&limit_end,10);
     cfg.ai_student_daily_limit=valid && !errno && limit_end && !*limit_end && daily>=1 && daily<=10000 ? (int)daily : 20;
     if (cfg.ai_student_daily_limit==20 && strcmp(limit,"20")) fprintf(stderr,"[config] AI_STUDENT_DAILY_LIMIT normalized or defaulted\n");
+
+    /* 并发配置（T0-3 D5）：默认值由 AIQB_CONCURRENCY 派生，环境变量可覆盖 */
+    {
+        const char *mode = env_or("MHD_MODE", "thread_pool");
+        if (strcmp(mode, "thread_pool") != 0 &&
+            strcmp(mode, "thread_per_connection") != 0) {
+            fprintf(stderr, "[config] invalid MHD_MODE; using thread_pool\n");
+            mode = "thread_pool";
+        }
+        cfg.mhd_mode = mode;
+    }
+    cfg.mhd_threads = env_int_range("MHD_THREADS", AIQB_MHD_THREADS, 1, 256);
+    cfg.mhd_connection_limit = (unsigned int)env_int_range(
+        "MHD_CONNECTION_LIMIT", AIQB_MHD_CONNECTION_LIMIT, 1, 65535);
+    cfg.db_pool_size = env_int_range("DB_POOL_SIZE", AIQB_DB_POOL_SIZE, 1, 256);
+    if (cfg.db_pool_size < cfg.mhd_threads) {
+        /* 契约 §2.5：连接池须 ≥ MHD_THREADS（每 worker 至少一个独占连接） */
+        fprintf(stderr,
+                "[config] DB_POOL_SIZE(%d) < MHD_THREADS(%d); raised to %d\n",
+                cfg.db_pool_size, cfg.mhd_threads, cfg.mhd_threads);
+        cfg.db_pool_size = cfg.mhd_threads;
+    }
+    cfg.sqlite_busy_timeout_ms = timeout_ms("SQLITE_BUSY_TIMEOUT_MS", 5000L);
     return cfg;
 }

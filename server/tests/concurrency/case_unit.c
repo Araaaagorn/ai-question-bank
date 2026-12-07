@@ -1,18 +1,18 @@
 /*
- * T0-2 并发正确性测试脚手架（独立运行，不接入 make test）。
+ * T0-2 并发正确性测试（T1-A~E 验收标准，已接入 make test Phase 1）。
  *
- * 目的：在并行化改造（T1-A~E）之前，用「多线程共享同一 sqlite3 连接」直接调用
- *       存储层函数，复现三类并发缺陷；改造后这些不变量应全部成立（转绿）。
+ * 用「多线程共享同一 sqlite3 连接」直接调用存储层函数，断言五个确定性不变量：
+ *   1) 并发建号（db_create_user）→ 所有用户 ID 全局唯一（T1-D 原子 ID）；
+ *   2) 并发追加题目（exams_append_question）→ 无读改写丢失更新，卷内题目数 == N（T1-E 事务）；
+ *   3) 并发扣次（teacher_api_resolve, charge=1）→ 额度计数 == N（T1-A 连接池 + T1-E 事务互斥）；
+ *   4) 多命名空间并发 kv_set → 数据无错位（T1-C safe_table_name 线程局部）；
+ *   5) 并发 session_create → 唯一有效会话数 == N（T1-B rwlock + 值拷贝语义）。
  *
- * 三个确定性不变量：
- *   1) 并发建号（db_create_user）→ 所有用户 ID 全局唯一；
- *   2) 并发追加题目（exams_append_question）→ 无读改写丢失更新，卷内题目数 == N；
- *   3) 并发扣次（teacher_api_resolve, charge=1）→ 额度计数 == 成功次数（N）。
+ * 历史说明：改造前 main 为「单共享连接 + 无应用层锁」，上述不变量被违反
+ * （复现缺陷）；T1-A~E 落地后全部转绿——本测试自 T1-A/E 起接入 make test
+ * Phase 1 作为回归门禁，独立复跑见同目录 run.sh。
  *
- * 说明：当前 main 为「单共享连接 + 无应用层锁」，上述不变量应被违反（本程序退出码非 0）。
- *       T1-A（连接池/WAL）、T1-D（原子 ID）、T1-E（事务收口）落地后应全部转绿。
- *
- * 运行：bash tests/concurrency/run.sh
+ * 运行（独立方式）：bash tests/concurrency/run.sh
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -26,6 +26,7 @@
 
 #include "auth.h"
 #include "cJSON.h"
+#include "config.h"
 #include "db.h"
 #include "exams.h"
 #include "kv_store.h"
@@ -160,7 +161,7 @@ static void *charge_worker(void *arg) {
     pthread_barrier_wait(&g_bar);
     TeacherExecution ex;
     cJSON *access = NULL;
-    (void)teacher_api_resolve(g_cfg, 3, "student", 10, 1, &ex, &access);
+    (void)teacher_api_resolve(g_cfg, g_db, 3, "student", 10, 1, &ex, &access);
     teacher_api_clear(&ex);
     cJSON_Delete(access);
     return NULL;
@@ -181,11 +182,12 @@ static int test_teacher_api_quota(void) {
 
     AppConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.db = db;
     cfg.ai_key_encryption_key =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     cfg.ai_student_daily_limit = 10000;
-    if (teacher_api_save(&cfg, 2, "sk-test-key-0123456789abcdefghijklmnopqrstuvwxyz",
+    /* T1-A：连接不再经 AppConfig 携带，显式传入每线程独占/共享连接。 */
+    if (teacher_api_save(&cfg, g_db, 2,
+                         "sk-test-key-0123456789abcdefghijklmnopqrstuvwxyz",
                          "deepseek-flash", 1) != NULL) {
         sqlite3_close(db); g_db = NULL; return 1;
     }
@@ -266,7 +268,7 @@ static int test_kv_safe_table_name(void) {
     return ok ? 0 : 1;
 }
 
-/* ── 测试 5：Session 并发创建无丢失（g_sessions 无锁） ── */
+/* ── 测试 5：Session 并发创建无丢失（T1-B：rwlock + 值拷贝语义） ── */
 static char g_tokens[SESS_THREADS][SESS_PER_THREAD][SESSION_TOKEN_LEN + 1];
 
 static void *session_worker(void *arg) {
@@ -274,8 +276,7 @@ static void *session_worker(void *arg) {
     pthread_barrier_wait(&g_bar);
     for (int m = 0; m < SESS_PER_THREAD; m++) {
         char tok[SESSION_TOKEN_LEN + 1];
-        if (session_create(1000 + (int)tid, "student", "n",
-                           tok, sizeof(tok)) == 0) {
+        if (session_create(1000 + (int)tid, "student", "n", tok, sizeof(tok)) == 0) {
             memcpy(g_tokens[tid][m], tok, sizeof(tok));
         } else {
             g_tokens[tid][m][0] = '\0';
@@ -311,13 +312,13 @@ static int test_session_race(void) {
     int valid = 0;
     for (int k = 0; k < nuniq; k++) {
         SessionInfo info;
-        if (session_lookup(uniq[k], &info) == 0) valid++;
+        if (session_lookup(uniq[k], &info) == 0 && info.user_id >= 1000) valid++;
     }
 
     int expected = SESS_THREADS * SESS_PER_THREAD;
     int ok = (valid == expected);
     if (!ok)
-        printf("        检测到：创建 %d 会话，仅 %d 个唯一有效（g_sessions 竞态/覆盖）\n",
+        printf("        检测到：创建 %d 会话，仅 %d 个唯一有效（会话竞态/覆盖）\n",
                expected, valid);
     return ok ? 0 : 1;
 }
@@ -346,6 +347,6 @@ int main(void) {
     }
 
     printf("\n======== 汇总：通过 %d / 失败 %d ========\n", pass, fail);
-    printf("改造前预期失败（复现缺陷）；T1-A~E 落地后应全部通过。\n");
+    printf("T1-A~E 落地后应全部通过（make test Phase 1 / bash tests/concurrency/run.sh）。\n");
     return fail > 0 ? 1 : 0;
 }

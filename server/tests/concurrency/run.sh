@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# T0-2 并发正确性测试：独立运行器（不接入 make test，改造前预期失败）。
+# T0-2 并发正确性测试：独立运行器（与 make test 中 Phase 1 的
+# tests/concurrency/case_unit.sh 等价，便于单组复跑/本地验证）。
 # 用法：bash tests/concurrency/run.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."   # 进入 server/ 目录
@@ -8,8 +9,8 @@ BIN="/tmp/aqb_concurrency_unit_$$"
 
 gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread \
     tests/concurrency/case_unit.c \
-    src/db.c src/exams.c src/ids.c src/teacher_api.c src/kv_store.c src/auth.c third_party/cJSON.c \
-    -lsqlite3 -lcrypto -lm -o "$BIN"
+    src/db.c src/ids.c src/exams.c src/teacher_api.c src/kv_store.c src/auth.c third_party/cJSON.c \
+    -lsqlite3 -lcrypto -lpthread -lm -o "$BIN"
 
 "$BIN"
 rc=$?
