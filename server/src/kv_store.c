@@ -24,7 +24,7 @@
  *        只保留字母、数字和下划线；若原始字符串含有不允许的字符，
  *        或首字符是数字，或结果为空，返回空串 ""。
  * @param ns  namespace 字符串。
- * @return const char*  指向静态缓冲区的指针（每次调用覆盖，不可保留跨调用引用）。
+ * @return const char*  指向线程本地缓冲区的指针（每线程独立，不可保留跨调用引用）。
  *                      返回 "" 表示名称非法。
  * @note  返回值不可 free()，不可跨两次调用保存。
  */
@@ -32,7 +32,7 @@
 #define MAX_NS_LEN 128
 
 static const char *safe_table_name(const char *ns) {
-    static char buf[256];
+    static _Thread_local char buf[256];
     int j = 0;
     int has_invalid = 0;
     int overlong = 0;

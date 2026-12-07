@@ -54,8 +54,10 @@ static cJSON *parse(const char *body,size_t length,const char *first,const char 
 }
 enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,const char *method,
                                   const char *body,size_t length,const AppConfig *cfg) {
-    Session *session=session_validate(extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")));
-    if (!session) return error_json(conn,401,"UNAUTHORIZED");
+    SessionInfo s_info;
+    if (session_lookup(extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
+        return error_json(conn,401,"UNAUTHORIZED");
+    SessionInfo *session=&s_info;
     if (!strcmp(url,"/api/v1/ai/access")) {
         if (strcmp(method,"GET")) {
             /* 独立Allow头以保持权限查询只读。 */

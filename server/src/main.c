@@ -11,6 +11,14 @@
 #include "exams.h"
 
 int main(void) {
+    /* ids.c 的原子取号依赖 SQLite >= 3.35（RETURNING 语法）。启动时提前校验并明确
+     * 拒绝低版本，避免在注册/建题/建卷时才暴露 SQL 语法错误。 */
+    if (sqlite3_libversion_number() < 3035000) {
+        fprintf(stderr, "✘ SQLite 版本过低：当前 %s，最低要求 3.35.0\n",
+                sqlite3_libversion());
+        return 1;
+    }
+
     AppConfig cfg = config_load();
 
     int rc = db_init(cfg.db_path);
