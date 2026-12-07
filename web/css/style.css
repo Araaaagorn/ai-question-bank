@@ -102,6 +102,7 @@ body {
 .btn-block { width: 100%; }
 .btn-secondary { background: #e5e7eb; color: #374151; }
 .btn-secondary:hover { background: #d1d5db; }
+.btn-secondary.active { background: #c7d2fe; border-color: #818cf8; }
 .btn-danger { background: #ef4444; color: #fff; }
 .btn-danger:hover { background: #dc2626; }
 
@@ -267,6 +268,24 @@ body {
   gap: 12px;
   margin-top: 24px;
 }
+
+/* ── Exam Export ── */
+.export-section {
+  background: #fff;
+  border-radius: 10px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  padding: 12px 18px;
+  margin: 12px 0;
+}
+
+.export-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.export-bar select { max-width: 130px; }
 
 /* ── Responsive ── */
 @media (max-width: 600px) {

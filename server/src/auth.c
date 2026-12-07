@@ -136,8 +136,8 @@ int session_lookup(const char *token, SessionInfo *out) {
     if (token == NULL || token[0] == '\0' || out == NULL) return -1;
     time_t now = time(NULL);
 
-    /* 写锁：命中过期会话时要在锁内把 active 置 false（惰性失效）。 */
-    pthread_rwlock_wrlock(&g_lock);
+    /* 读锁覆盖正常查询；仅命中已过期会话时才需要写锁置失效（惰性失效）。 */
+    pthread_rwlock_rdlock(&g_lock);
     for (int i = 0; i < g_session_count; i++) {
         Session *s = &g_sessions[i];
         if (s->active && strcmp(s->token, token) == 0) {
@@ -148,8 +148,18 @@ int session_lookup(const char *token, SessionInfo *out) {
                 pthread_rwlock_unlock(&g_lock);
                 return 0;
             }
-            /* 过期 → 标记失效 */
-            s->active = false;
+            /* 命中已过期会话：先释放读锁，改取写锁后按 token 重新定位并置失效。
+             * 写锁下数组可能已被清理/压缩，不能沿用读锁下的下标。 */
+            pthread_rwlock_unlock(&g_lock);
+            pthread_rwlock_wrlock(&g_lock);
+            for (int j = 0; j < g_session_count; j++) {
+                Session *exp = &g_sessions[j];
+                if (exp->active && strcmp(exp->token, token) == 0 &&
+                    exp->expires_at <= now) {
+                    exp->active = false;
+                    break;
+                }
+            }
             pthread_rwlock_unlock(&g_lock);
             return -1;
         }
