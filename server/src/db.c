@@ -14,6 +14,7 @@
 #include "cJSON.h"
 #include "db.h"
 #include "kv_store.h"
+#include "ids.h"
 
 /* ── SHA-256 工具 ── */
 
@@ -286,11 +287,9 @@ int db_create_user(sqlite3 *db, const char *username,
         return 1;  /* 用户名已存在 */
     }
 
-    /* 用 kv_list_keys 统计已有用户数来生成 id */
-    int count = 0;
-    char **keys = kv_list_keys(db, "users", &count);
-    int next_id = count + 1;
-    kv_free_str_array(keys);
+    /* 原子分配用户 id（counters 表，避免并发建号撞 id） */
+    int next_id = 0;
+    if (id_next(db, "users", &next_id) != 0) return -1;
 
     char id_str[16];
     snprintf(id_str, sizeof(id_str), "%d", next_id);

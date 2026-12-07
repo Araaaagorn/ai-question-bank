@@ -11,6 +11,7 @@
 #include "cJSON.h"
 #include "kv_store.h"
 #include "exams.h"
+#include "ids.h"
 
 #define EXAMS_NS "edata"
 #define EXAMS_MAX_NAME 100
@@ -99,18 +100,7 @@ static int set_updated(sqlite3 *db, int id) {
 }
 
 static int next_exam_id(sqlite3 *db, int *out) {
-    int count = 0;
-    char **keys = kv_list_keys(db, EXAMS_NS, &count);
-    if (keys == NULL) return EXAMS_STORE_FAILED;
-
-    int max_id = 0;
-    for (int i = 0; i < count; i++) {
-        int id = 0;
-        if (kv_str_to_int(keys[i], &id) == 0 && id > max_id) max_id = id;
-    }
-    kv_free_str_array(keys);
-    *out = max_id + 1;
-    return EXAMS_OK;
+    return id_next(db, EXAMS_NS, out) == 0 ? EXAMS_OK : EXAMS_STORE_FAILED;
 }
 
 /* 读取已存储的 questions JSON，始终返回数组（失败/OOM 返回 NULL）。 */
