@@ -490,6 +490,7 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
         role = json_get_string(u_root, "role");
         name = json_get_string(u_root, "name");
     }
+    cJSON_Delete(u_root);
 
     char token_buf[SESSION_TOKEN_LEN + 1];
     const char *token = NULL;
@@ -2343,9 +2344,10 @@ static int chat_fields_valid(cJSON *root) {
     return conversation == NULL || (cJSON_IsString(conversation) && chat_uuid_valid(conversation->valuestring));
 }
 
-static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
+enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
-                                    size_t body_len, const AppConfig *cfg, sqlite3 *db) {
+                                    size_t body_len, const AppConfig *cfg, sqlite3 *db, ChatProxyRequest *out) {
+    memset(out, 0, sizeof(*out));
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
     if (session_lookup(db, extract_bearer_token(authorization), &s_info) != 0)
@@ -2452,24 +2454,48 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         if (!chat_uuid_valid(job_id)) return chat_error(conn, 404, "JOB_NOT_FOUND", "任务不存在或已过期");
         snprintf(path, sizeof(path), "/internal/v1/jobs/%s", job_id);
     }
-    char *response = NULL;
-    int http_status = ai_service_request(cfg, method, path, session->user_id, payload, &response);
-    if (payload) OPENSSL_cleanse(payload,strlen(payload));
-    cJSON_free(payload);
-    /* 仅明确未接收的响应释放；超时/损坏响应不能证明未执行，保守计次。 */
-    if (execution.charge_id && response) {
-        cJSON *answer=cJSON_Parse(response);
-        cJSON *code=cJSON_GetObjectItemCaseSensitive(answer,"code");
-        int rejected=http_status==400 || http_status==404 || http_status==409 || http_status==413 || http_status==415 ||
-            (http_status==503 && cJSON_IsString(code) && !strcmp(code->valuestring,"AI_BUSY"));
-        if (rejected && teacher_api_refund(db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
-        cJSON_Delete(answer);
-    }
+    out->ready = 1;
+    out->payload = payload;
+    out->user_id = session->user_id;
+    out->charge_id = execution.charge_id;
+    snprintf(out->method, sizeof(out->method), "%s", method);
+    snprintf(out->path, sizeof(out->path), "%s", path);
     teacher_api_clear(&execution);
-    if (response == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
-    enum MHD_Result ret = reply_json(conn, (unsigned int)http_status, response);
+    return MHD_YES;
+}
+
+int route_chat_rejected(int status, const char *response) {
+    if (!response) return 0;
+    cJSON *answer = cJSON_Parse(response);
+    cJSON *code = cJSON_GetObjectItemCaseSensitive(answer, "code");
+    int rejected = status == 400 || status == 404 || status == 409 ||
+        status == 413 || status == 415 || (status == 503 &&
+        cJSON_IsString(code) && !strcmp(code->valuestring, "AI_BUSY"));
+    cJSON_Delete(answer);
+    return rejected;
+}
+
+/* Synchronous entry point retained for direct dispatch callers. The HTTP
+ * daemon routes chat through the asynchronous executor. */
+static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
+    const char *method, const char *body, size_t body_len,
+    const AppConfig *cfg, sqlite3 *db) {
+    ChatProxyRequest request;
+    enum MHD_Result result = route_chat_prepare(conn, url, method, body, body_len,
+                                                cfg, db, &request);
+    if (!request.ready) return result;
+    char *response = NULL;
+    int status = ai_service_request(cfg, request.method, request.path,
+                                    request.user_id, request.payload, &response);
+    if (request.payload) OPENSSL_cleanse(request.payload, strlen(request.payload));
+    cJSON_free(request.payload);
+    if (request.charge_id && route_chat_rejected(status, response) &&
+        teacher_api_refund(db, request.charge_id))
+        fprintf(stderr, "[teacher-api] refund failed\n");
+    if (!response) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+    result = reply_json(conn, (unsigned int)status, response);
     free(response);
-    return ret;
+    return result;
 }
 
 /* ── 静态文件服务 ── */
