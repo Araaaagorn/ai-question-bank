@@ -1,11 +1,86 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <curl/curl.h>
 #include "cJSON.h"
 #include "ai_client.h"
+
+typedef struct {
+    CURL *handle;
+    int busy;
+} CurlSlot;
+
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static CurlSlot *pool;
+static unsigned int pool_size;
+
+int ai_client_init(unsigned int capacity) {
+    if (capacity == 0 || capacity > 65535) return -1;
+    pthread_mutex_lock(&pool_lock);
+    if (pool != NULL) {
+        pthread_mutex_unlock(&pool_lock);
+        return -1;
+    }
+    pool = calloc(capacity, sizeof(*pool));
+    if (pool != NULL) pool_size = capacity;
+    pthread_mutex_unlock(&pool_lock);
+    return pool != NULL ? 0 : -1;
+}
+
+/* The mutex covers leasing only, never a network transfer. A CURL handle
+ * may move between threads, but exactly one request owns it at a time. */
+static CURL *lease_handle(int *pooled) {
+    *pooled = 0;
+    pthread_mutex_lock(&pool_lock);
+    if (pool == NULL) {
+        pthread_mutex_unlock(&pool_lock);
+        return curl_easy_init();
+    }
+    for (unsigned int i = 0; i < pool_size; i++) {
+        if (pool[i].busy) continue;
+        if (pool[i].handle == NULL) pool[i].handle = curl_easy_init();
+        if (pool[i].handle == NULL) break;
+        pool[i].busy = 1;
+        *pooled = 1;
+        CURL *handle = pool[i].handle;
+        pthread_mutex_unlock(&pool_lock);
+        return handle;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    return NULL;
+}
+
+static void release_handle(CURL *handle, int pooled) {
+    if (!pooled) {
+        curl_easy_cleanup(handle);
+        return;
+    }
+    /* Remove user headers, body and callback pointers before their buffers
+     * expire. easy_reset preserves the connection and DNS caches. */
+    curl_easy_reset(handle);
+    pthread_mutex_lock(&pool_lock);
+    for (unsigned int i = 0; i < pool_size; i++) {
+        if (pool[i].handle == handle) {
+            pool[i].busy = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pool_lock);
+}
+
+void ai_client_close(void) {
+    /* Caller has joined all workers. */
+    pthread_mutex_lock(&pool_lock);
+    for (unsigned int i = 0; i < pool_size; i++)
+        if (pool[i].handle != NULL) curl_easy_cleanup(pool[i].handle);
+    free(pool);
+    pool = NULL;
+    pool_size = 0;
+    pthread_mutex_unlock(&pool_lock);
+}
 
 #define MAX_AI_RESPONSE 65536U
 typedef struct { char *data; size_t len; int too_large; int allocation_failed; } ResponseBuffer;
@@ -63,14 +138,16 @@ int ai_service_request(const AppConfig *cfg, const char *method, const char *pat
     snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s", cfg->ai_service_token);
     snprintf(owner, sizeof(owner), "X-User-Id: %d", user_id);
 
-    CURL *curl = curl_easy_init();
-    if (curl == NULL) return failure(out_json, 500, "{\"error\":\"服务器内部错误\",\"code\":\"INTERNAL_ERROR\"}");
+    int pooled;
+    CURL *curl = lease_handle(&pooled);
+    if (curl == NULL) return failure(out_json, 503,
+        "{\"error\":\"AI 服务繁忙\",\"code\":\"AI_BUSY\"}");
     struct curl_slist *headers = NULL;
     const char *values[] = { authorization, owner, "Content-Type: application/json", "Accept: application/json" };
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         struct curl_slist *next = curl_slist_append(headers, values[i]);
         if (next == NULL) {
-            curl_slist_free_all(headers); curl_easy_cleanup(curl);
+            curl_slist_free_all(headers); release_handle(curl, pooled);
             return failure(out_json, 500, "{\"error\":\"服务器内部错误\",\"code\":\"INTERNAL_ERROR\"}");
         }
         headers = next;
@@ -94,8 +171,8 @@ int ai_service_request(const AppConfig *cfg, const char *method, const char *pat
     CURLcode result = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    release_handle(curl, pooled);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     if (result != CURLE_OK) {
         free(response.data);
         if (response.allocation_failed) return failure(out_json, 500,

@@ -163,17 +163,41 @@ int http_server_start(const AppConfig *cfg) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    /* cfg and startup state are immutable until all workers have stopped. */
+    g_stop = 0;
+    signal(SIGPIPE, SIG_IGN);
+    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    unsigned int threads = 0;
+    if (strcmp(cfg->mhd_mode, "thread_per_connection") == 0)
+        flags |= MHD_USE_THREAD_PER_CONNECTION;
+    else
+        threads = (unsigned int)cfg->mhd_threads;
+
+    struct MHD_OptionItem options[] = {
+        { MHD_OPTION_CONNECTION_LIMIT, cfg->mhd_connection_limit, NULL },
+        { MHD_OPTION_END, 0, NULL },
+        { MHD_OPTION_END, 0, NULL }
+    };
+    /* MHD rejects a pool size in thread-per-connection mode. Size 1 uses
+     * its single polling worker, preserving a useful baseline for benchmarks. */
+    if (threads > 1) {
+        options[1].option = MHD_OPTION_THREAD_POOL_SIZE;
+        options[1].value = threads;
+    }
     struct MHD_Daemon *daemon = MHD_start_daemon(
-        MHD_USE_INTERNAL_POLLING_THREAD,
+        flags,
         (uint16_t)cfg->port, NULL, NULL,
         &request_handler, (void *)cfg,
         MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
+        MHD_OPTION_ARRAY, options,
         MHD_OPTION_END);
     if (daemon == NULL) {
         fprintf(stderr, "✘ HTTP 服务启动失败（端口 %d 可能被占用）\n", cfg->port);
         return -1;
     }
 
+    fprintf(stderr, "[http] mode=%s workers=%u connection_limit=%u\n",
+            cfg->mhd_mode, threads, cfg->mhd_connection_limit);
     fprintf(stderr, "✔ HTTP 服务运行中: http://0.0.0.0:%d （Ctrl+C 停止）\n", cfg->port);
     while (!g_stop) sleep(1);
 
