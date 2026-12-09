@@ -5,61 +5,26 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <pthread.h>
 #include <openssl/rand.h>
 
 #include "auth.h"
+#include "session_store.h"
 
-/* ── 内部会话记录（含 token/expires，不对外暴露） ── */
-typedef struct {
-    char    token[SESSION_TOKEN_LEN + 1];
-    int     user_id;
-    char    role[16];
-    char    name[64];
-    time_t  expires_at;
-    bool    active;
-} Session;
+/* 会话后端（T2-A）：从进程内存数组迁到 SQLite sessions 表，
+ * 使 nginx 后面的多个 C 实例共享登录态（同一账号在任一实例登录，
+ * 其余实例都能校验通过）。并发安全由 SQLite 的 WAL + busy_timeout
+ * 与每请求独占连接保证，本文件不再持有进程级锁。 */
 
-static Session g_sessions[MAX_SESSIONS];
-static int g_session_count = 0;
-static int g_create_counter = 0;       /* 用于控制定期清理的频率 */
-static pthread_rwlock_t g_lock = PTHREAD_RWLOCK_INITIALIZER;
+/* 连续 token 冲突的重试上限（密码学随机源的碰撞概率可忽略，仅防御性重试）。 */
+#define SESSION_TOKEN_RETRIES 5
 
-/* 每调用 session_create 多少次后触发一次定期清理 */
-#define SESSION_CLEANUP_INTERVAL 16
+/* 每创建多少个会话触发一次过期清理，避免僵尸行堆积（替代旧的数组压缩频率）。 */
+#define SESSION_PURGE_INTERVAL 16
 
-/* 扫描并压缩 session 数组：移除所有失效条目（active=false 或已过期），
- * 将有效条目连续排列在数组头部，更新 g_session_count。
- * 调用方必须已持有写锁。 */
-static void session_cleanup_locked(void) {
-    time_t now = time(NULL);
-    int write_idx = 0;
+static long g_ttl_seconds = SESSION_TTL_SECONDS_DEFAULT;
+static int g_create_counter = 0;
 
-    for (int read_idx = 0; read_idx < g_session_count; read_idx++) {
-        Session *s = &g_sessions[read_idx];
-
-        /* 检查是否过期（过期也视为失效） */
-        if (s->active && s->expires_at <= now) {
-            s->active = false;
-        }
-
-        if (s->active) {
-            if (write_idx != read_idx) {
-                g_sessions[write_idx] = g_sessions[read_idx];
-            }
-            write_idx++;
-        }
-    }
-
-    /* 将新释放的槽位清零（可选，防残留数据干扰） */
-    for (int i = write_idx; i < g_session_count; i++) {
-        memset(&g_sessions[i], 0, sizeof(Session));
-    }
-
-    g_session_count = write_idx;
-}
-
-/* AI授权依赖会话身份，使用密码学随机数；随机源失败时拒绝创建。 */
+/* AI 授权依赖会话身份，使用密码学随机数；随机源失败时拒绝创建。 */
 static int generate_token(char *buf, size_t len) {
     static const char hex[] = "0123456789abcdef";
     unsigned char bytes[SESSION_TOKEN_LEN / 2];
@@ -72,112 +37,72 @@ static int generate_token(char *buf, size_t len) {
     return 0;
 }
 
-int session_create(int user_id, const char *role, const char *name,
-                   char *token_out, size_t token_out_cap) {
-    if (token_out == NULL || token_out_cap < SESSION_TOKEN_LEN + 1) return -1;
-
-    char token[SESSION_TOKEN_LEN + 1];
-
-    pthread_rwlock_wrlock(&g_lock);
-
-    /* 定期清理：每 SESSION_CLEANUP_INTERVAL 次创建触发一次压缩，避免槽位被僵尸 session 耗尽 */
-    g_create_counter++;
-    if (g_create_counter % SESSION_CLEANUP_INTERVAL == 0) {
-        session_cleanup_locked();
+int session_init(sqlite3 *db, long ttl_seconds) {
+    if (db == NULL) return -1;
+    if (ttl_seconds >= 60 && ttl_seconds <= 720L * 3600L) g_ttl_seconds = ttl_seconds;
+    if (session_store_init(db) != 0) return -1;
+    /* 启动即清一次历史残留（上轮进程留下的过期/已登出行）。 */
+    long long now = (long long)time(NULL);
+    int purged = session_store_purge(db, now);
+    if (purged < 0) {
+        fprintf(stderr, "[auth] 启动期会话清理失败（不影响启动）\n");
+    } else if (purged > 0) {
+        fprintf(stderr, "[auth] 启动期清理过期会话 %d 条\n", purged);
     }
-
-    /* 槽位仍不够则强制清理一次；若清理后仍不足才真正失败 */
-    if (g_session_count >= MAX_SESSIONS) {
-        session_cleanup_locked();
-        if (g_session_count >= MAX_SESSIONS) {
-            pthread_rwlock_unlock(&g_lock);
-            return -1;
-        }
-    }
-
-    /* 在写锁内生成并查重，避免并发下两个线程拿到同一 token。 */
-    bool unique = false;
-    for (int retry = 0; retry < 5; retry++) {
-        if (generate_token(token, sizeof(token)) != 0) {
-            pthread_rwlock_unlock(&g_lock);
-            return -1;
-        }
-        bool collision = false;
-        for (int i = 0; i < g_session_count; i++) {
-            if (g_sessions[i].active &&
-                strcmp(g_sessions[i].token, token) == 0) {
-                collision = true;
-                break;
-            }
-        }
-        if (!collision) { unique = true; break; }
-    }
-    if (!unique) {
-        pthread_rwlock_unlock(&g_lock);
-        return -1;
-    }
-
-    Session *s = &g_sessions[g_session_count];
-    memcpy(s->token, token, sizeof(token));
-    s->user_id    = user_id;
-    s->expires_at = time(NULL) + 86400;  /* 24 小时后过期 */
-    s->active     = true;
-    snprintf(s->role, sizeof(s->role), "%s", role ? role : "");
-    snprintf(s->name, sizeof(s->name), "%s", name ? name : "");
-
-    g_session_count++;
-    pthread_rwlock_unlock(&g_lock);
-
-    memcpy(token_out, token, sizeof(token));
     return 0;
 }
 
-int session_lookup(const char *token, SessionInfo *out) {
-    if (token == NULL || token[0] == '\0' || out == NULL) return -1;
-    time_t now = time(NULL);
+int session_create(sqlite3 *db, int user_id, const char *role, const char *name,
+                   char *token_out, size_t token_out_cap) {
+    if (db == NULL || token_out == NULL || token_out_cap < SESSION_TOKEN_LEN + 1) return -1;
 
-    /* 读锁覆盖正常查询；仅命中已过期会话时才需要写锁置失效（惰性失效）。 */
-    pthread_rwlock_rdlock(&g_lock);
-    for (int i = 0; i < g_session_count; i++) {
-        Session *s = &g_sessions[i];
-        if (s->active && strcmp(s->token, token) == 0) {
-            if (s->expires_at > now) {
-                out->user_id = s->user_id;
-                snprintf(out->role, sizeof(out->role), "%s", s->role);
-                snprintf(out->name, sizeof(out->name), "%s", s->name);
-                pthread_rwlock_unlock(&g_lock);
-                return 0;
-            }
-            /* 命中已过期会话：先释放读锁，改取写锁后按 token 重新定位并置失效。
-             * 写锁下数组可能已被清理/压缩，不能沿用读锁下的下标。 */
-            pthread_rwlock_unlock(&g_lock);
-            pthread_rwlock_wrlock(&g_lock);
-            for (int j = 0; j < g_session_count; j++) {
-                Session *exp = &g_sessions[j];
-                if (exp->active && strcmp(exp->token, token) == 0 &&
-                    exp->expires_at <= now) {
-                    exp->active = false;
-                    break;
-                }
-            }
-            pthread_rwlock_unlock(&g_lock);
-            return -1;
-        }
+    long long now = (long long)time(NULL);
+
+    /* 定期清理：每 SESSION_PURGE_INTERVAL 次创建触发一次，分摊清理成本。
+     * 清理失败不阻塞登录（过期行本来就查不出来）。 */
+    if (++g_create_counter % SESSION_PURGE_INTERVAL == 0) {
+        (void)session_store_purge(db, now);
     }
-    pthread_rwlock_unlock(&g_lock);
+
+    char token[SESSION_TOKEN_LEN + 1];
+    for (int retry = 0; retry < SESSION_TOKEN_RETRIES; retry++) {
+        if (generate_token(token, sizeof(token)) != 0) return -1;
+        int rc = session_store_insert(db, token, user_id, role, name,
+                                      now, now + g_ttl_seconds);
+        if (rc == 1) {
+            memcpy(token_out, token, sizeof(token));
+            return 0;
+        }
+        if (rc < 0) return -1; /* 非冲突错误（磁盘满、DB 只读等）：不再重试 */
+        /* rc == 0：token 已存在，换一个重试 */
+    }
     return -1;
 }
 
-void session_destroy(const char *token) {
-    if (token == NULL) return;
-    pthread_rwlock_wrlock(&g_lock);
-    for (int i = 0; i < g_session_count; i++) {
-        if (g_sessions[i].active && strcmp(g_sessions[i].token, token) == 0) {
-            g_sessions[i].active = false;
-            break;
-        }
+int session_lookup(sqlite3 *db, const char *token, SessionInfo *out) {
+    if (db == NULL || token == NULL || token[0] == '\0' || out == NULL) return -1;
+
+    long long now = (long long)time(NULL);
+    int rc = session_store_read(db, token, now, &out->user_id,
+                                out->role, sizeof(out->role),
+                                out->name, sizeof(out->name));
+    if (rc == 1) return 0;
+    if (rc == 0) {
+        /* 惰性失效：命中已过期记录时置 active=0，与改造前语义一致。
+         * 多实例下这一步是幂等的 UPDATE，谁先到谁生效。 */
+        (void)session_store_deactivate_expired(db, token, now);
     }
-    pthread_rwlock_unlock(&g_lock);
+    return -1;
+}
+
+void session_destroy(sqlite3 *db, const char *token) {
+    if (db == NULL || token == NULL || token[0] == '\0') return;
+    (void)session_store_delete(db, token);
+}
+
+int session_count_active(sqlite3 *db) {
+    if (db == NULL) return -1;
+    return session_store_count_active(db, (long long)time(NULL));
 }
 
 const char *extract_bearer_token(const char *auth_header) {

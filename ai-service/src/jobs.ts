@@ -122,6 +122,16 @@ export class Jobs {
     }
     return this.view(job);
   }
+  /** 运行期统计（T2-D 可观测性）：只读快照，不改变任务状态。 */
+  stats() {
+    return {
+      queued: this.queue.length,
+      running: this.running,
+      jobs: this.jobs.size,
+      conversations: this.conversations.size,
+      stopped: this.stopped,
+    };
+  }
   private view(job: Job) {
     const result: Record<string, unknown> = {
       job_id: job.id, conversation_id: job.conversation.id, question_id: job.request.question.id,

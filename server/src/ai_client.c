@@ -17,6 +17,11 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static CurlSlot *pool;
 static unsigned int pool_size;
 
+/* 运行期统计（T2-D）：只在借还句柄处更新，不加额外锁。 */
+static unsigned int  g_in_flight = 0;
+static unsigned long g_served = 0;
+static unsigned long g_lease_misses = 0;
+
 int ai_client_init(unsigned int capacity) {
     if (capacity == 0 || capacity > 65535) return -1;
     pthread_mutex_lock(&pool_lock);
@@ -58,6 +63,7 @@ static void release_handle(CURL *handle, int pooled) {
         curl_easy_cleanup(handle);
         return;
     }
+    __atomic_sub_fetch(&g_in_flight, 1, __ATOMIC_RELAXED);
     /* Remove user headers, body and callback pointers before their buffers
      * expire. easy_reset preserves the connection and DNS caches. */
     curl_easy_reset(handle);
@@ -116,22 +122,36 @@ static int token_valid(const char *token) {
     return 1;
 }
 
+/* T2-B 粘性路由：同一 user_id 恒定映射到同一 AI 服务实例。
+ * 这样该用户的 job/conversation 始终落在同一个 Node 进程内存里，
+ * 无需引入 Redis 即可让 N 个 Node 实例横向扩展；
+ * 代价是单实例故障会使其分片内的任务不可用（见 T2-0 决策文档 D7）。 */
+static const char *pick_base(const AppConfig *cfg, int user_id) {
+    int n = cfg->ai_service_instance_count;
+    if (n <= 1 || cfg->ai_service_instances[0] == NULL) return cfg->ai_service_url;
+    int idx = user_id % n;
+    if (idx < 0) idx += n;
+    if (idx >= n) idx = 0;
+    return cfg->ai_service_instances[idx];
+}
+
 int ai_service_request(const AppConfig *cfg, const char *method, const char *path,
                        int user_id, const char *body, char **out_json) {
     if (out_json == NULL) return 500;
     *out_json = NULL;
-    if (!token_valid(cfg->ai_service_token) || cfg->ai_service_url == NULL) {
+    const char *base = pick_base(cfg, user_id);
+    if (!token_valid(cfg->ai_service_token) || base == NULL) {
         return failure(out_json, 503,
             "{\"error\":\"AI 服务尚未配置\",\"code\":\"AI_SERVICE_UNAVAILABLE\"}");
     }
     char url[2048];
-    size_t base_len = strlen(cfg->ai_service_url);
-    while (base_len > 0 && cfg->ai_service_url[base_len - 1] == '/') base_len--;
+    size_t base_len = strlen(base);
+    while (base_len > 0 && base[base_len - 1] == '/') base_len--;
     if (base_len + strlen(path) >= sizeof(url)) {
         return failure(out_json, 503,
             "{\"error\":\"AI 服务配置不正确\",\"code\":\"AI_SERVICE_UNAVAILABLE\"}");
     }
-    memcpy(url, cfg->ai_service_url, base_len);
+    memcpy(url, base, base_len);
     strcpy(url + base_len, path);
     char authorization[160];
     char owner[64];
@@ -140,8 +160,13 @@ int ai_service_request(const AppConfig *cfg, const char *method, const char *pat
 
     int pooled;
     CURL *curl = lease_handle(&pooled);
-    if (curl == NULL) return failure(out_json, 503,
-        "{\"error\":\"AI 服务繁忙\",\"code\":\"AI_BUSY\"}");
+    if (curl == NULL) {
+        __atomic_add_fetch(&g_lease_misses, 1, __ATOMIC_RELAXED);
+        return failure(out_json, 503,
+            "{\"error\":\"AI 服务繁忙\",\"code\":\"AI_BUSY\"}");
+    }
+    if (pooled) __atomic_add_fetch(&g_in_flight, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_served, 1, __ATOMIC_RELAXED);
     struct curl_slist *headers = NULL;
     const char *values[] = { authorization, owner, "Content-Type: application/json", "Accept: application/json" };
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
@@ -228,4 +253,12 @@ int ai_service_request(const AppConfig *cfg, const char *method, const char *pat
     cJSON_Delete(json);
     *out_json = response.data;
     return (int)status;
+}
+
+void ai_client_stats(AiClientStats *out) {
+    if (out == NULL) return;
+    out->capacity = __atomic_load_n(&pool_size, __ATOMIC_RELAXED);
+    out->in_flight = __atomic_load_n(&g_in_flight, __ATOMIC_RELAXED);
+    out->served = __atomic_load_n(&g_served, __ATOMIC_RELAXED);
+    out->lease_misses = __atomic_load_n(&g_lease_misses, __ATOMIC_RELAXED);
 }
