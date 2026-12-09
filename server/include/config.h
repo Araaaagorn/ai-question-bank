@@ -7,6 +7,10 @@
 #define AI_REQUEST_TIMEOUT_MS_DEFAULT 2000L
 #define AI_SERVICE_TIMEOUT_MS_MAX 60000L
 
+/* T2-B：AI 服务（Node）多实例地址上限。C 侧按 user_id 取模粘性路由，
+ * 同一用户的提交/轮询/取消都落在同一实例，进程内 jobs 状态因此始终可见。 */
+#define AIQB_MAX_AI_INSTANCES 8
+
 /* 应用配置：从环境变量加载（未设置时使用默认值）。
  * systemd 部署时由 EnvironmentFile 加载 server/.env 注入。
  *
@@ -34,6 +38,12 @@ typedef struct {
     unsigned int mhd_connection_limit;  /* MHD_CONNECTION_LIMIT：1..65535，默认 AIQB_MHD_CONNECTION_LIMIT */
     int          db_pool_size;          /* DB_POOL_SIZE：1..256，须 ≥ MHD_THREADS */
     long         sqlite_busy_timeout_ms; /* SQLITE_BUSY_TIMEOUT_MS：1..60000，默认5000 */
+
+    /* 多实例部署（T2） */
+    const char  *instance_id;           /* INSTANCE_ID：实例标识，默认 "port-<PORT>"，用于 /health */
+    long         session_ttl_seconds;   /* SESSION_TTL_HOURS：1..720 小时，默认 24 → 86400 秒 */
+    const char  *ai_service_instances[AIQB_MAX_AI_INSTANCES]; /* AI_SERVICE_URLS 解析结果 */
+    int          ai_service_instance_count;                   /* 至少 1（退回 AI_SERVICE_URL） */
 } AppConfig;
 
 AppConfig config_load(void);

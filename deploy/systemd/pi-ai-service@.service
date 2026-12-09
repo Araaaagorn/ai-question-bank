@@ -1,0 +1,34 @@
+[Unit]
+# T2-C：Pi（Node）服务多实例模板单元。实例名即监听端口：pi-ai-service@8001 / @8003
+# 注意：Node 侧 jobs/conversations 仍在进程内存（T2-B 采用 user_id 粘性路由，
+# 不把 job 态外置），因此 C 的 AI_SERVICE_URLS 顺序决定用户落到哪个实例，
+# 增删 Node 实例会改变取模结果 —— 计划内维护请先停 C 再改 URL 列表。
+Description=Pi AI Service (instance %i)
+After=network.target
+
+[Service]
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ai-question-bank/ai-service
+
+# 公共配置：AI_SERVICE_TOKEN / AI_API_KEY / AI_MODEL / AI_ROUTING_MODE 等
+EnvironmentFile=/opt/ai-question-bank/ai-service/.env
+EnvironmentFile=-/opt/ai-question-bank/ai-service/.env-%i
+
+Environment=AI_SERVICE_HOST=127.0.0.1
+Environment=AI_SERVICE_PORT=%i
+Environment=INSTANCE_ID=pi-%i
+
+# 按实际 node 路径调整（which node 的结果；Ubuntu 官方包为 /usr/bin/node）
+ExecStart=/usr/bin/node dist/src/server.js
+Restart=always
+RestartSec=3
+
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

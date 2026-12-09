@@ -1,0 +1,38 @@
+[Unit]
+# T2-C：C 后端多实例模板单元。实例名即监听端口：ai-question-bank@8000 / @8002 / @8004
+# 所有实例共享同一个 SQLite 库（WAL），会话与业务数据在库内，进程内无关键状态。
+Description=AI Question Bank C Server (instance %i)
+After=network.target
+
+[Service]
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ai-question-bank/server
+
+# 公共配置：DATABASE_PATH / AI_SERVICE_URLS / AI_SERVICE_TOKEN / 密钥等
+EnvironmentFile=/opt/ai-question-bank/server/.env
+# 可选：按实例覆盖（如该实例想单独连不同的库或日志级别）；缺省不报错
+EnvironmentFile=-/opt/ai-question-bank/server/.env-%i
+
+# 实例身份：端口来自单元名，实例 ID 用于 /api/v1/health 区分实例
+Environment=PORT=%i
+Environment=INSTANCE_ID=c-%i
+
+ExecStart=/opt/ai-question-bank/server/ai-question-bank-server
+Restart=always
+RestartSec=3
+
+# 停止时先停收新连接，再等待在途请求结束；超时强杀
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=15
+
+# 多实例共享 sqlite 文件描述符与连接，抬高句柄上限避免 EMFILE
+LimitNOFILE=65535
+
+# 轻量加固：服务只需读写自己的部署目录与数据目录
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

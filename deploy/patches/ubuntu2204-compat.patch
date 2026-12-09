@@ -1,0 +1,58 @@
+# Ubuntu 22.04 环境兼容补丁（不属于 T2 范围，按需应用）
+#
+# 背景：下面两处写法来自历史提交，与本分支无关，但在 Ubuntu 22.04 默认工具链上会直接
+# 导致编译失败或关键接口报错：
+#   1) server/src/ai_client.c —— CURLOPT_PROTOCOLS_STR 需要 libcurl >= 7.85（#14 引入）
+#   2) server/src/teacher_api.c —— unixepoch() 需要 SQLite >= 3.38（#16 引入）
+# 22.04 默认是 libcurl 7.81 / SQLite 3.37.2：前者编译期 undeclared，后者运行时 SQL 报错，
+# 表现为 /api/v1/teacher/ai-api 返回 503、teacher_api 与并发额度相关用例全挂。
+#
+# 用法（只用在部署机/验证机，不要提交应用后的结果）：
+#   git apply deploy/patches/ubuntu2204-compat.patch
+#   make -C server build
+# 撤回：
+#   git apply -R deploy/patches/ubuntu2204-compat.patch
+#
+# 根治应由 #14 / #16 的 owner 在 main 上处理（加版本分支或统一升级部署镜像），
+# 本补丁仅为在 22.04 上跑多实例验收的临时绕行。
+diff --git a/server/src/ai_client.c b/server/src/ai_client.c
+index adde40e..27e2a44 100644
+--- a/server/src/ai_client.c
++++ b/server/src/ai_client.c
+@@ -186,7 +186,14 @@ int ai_service_request(const AppConfig *cfg, const char *method, const char *pat
+     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+     curl_easy_setopt(curl, CURLOPT_PROXY, ""); /* 内部请求绕过系统代理，避免服务凭证外泄。 */
+     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
++    /* 限制协议只允许 http/https。CURLOPT_PROTOCOLS_STR 需要 libcurl >= 7.85
++     * （Ubuntu 22.04 自带 7.81），低版本回退到等价的位掩码写法，
++     * 否则部署机直接编译失败（T2-C 多实例部署的前置条件）。 */
++#if LIBCURL_VERSION_NUM >= 0x075500
+     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
++#else
++    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
++#endif
+     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_data);
+     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+     if (body != NULL) {
+diff --git a/server/src/teacher_api.c b/server/src/teacher_api.c
+index c42c6cb..db0a4c8 100644
+--- a/server/src/teacher_api.c
++++ b/server/src/teacher_api.c
+@@ -179,14 +179,14 @@ const char *teacher_api_save(const AppConfig *cfg, sqlite3 *db, int teacher, con
+     snprintf(slot.mask,sizeof(slot.mask),"****%s",key+strlen(key)-4);
+     if (crypt(cfg,teacher,&slot,plain,1)) { error=CRYPTO_UNAVAILABLE; goto done; }
+     if (prepare(db,"INSERT INTO teacher_ai_credentials(teacher_id,owner_key,model,secret,masked_key,enabled,version,updated_at) "
+-        "VALUES(?,?,?,?,?,?,?,unixepoch()) ON CONFLICT(teacher_id) DO UPDATE SET owner_key=excluded.owner_key,model=excluded.model,"
++        "VALUES(?,?,?,?,?,?,?,CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(teacher_id) DO UPDATE SET owner_key=excluded.owner_key,model=excluded.model,"
+         "secret=excluded.secret,masked_key=excluded.masked_key,enabled=excluded.enabled,version=excluded.version,updated_at=excluded.updated_at",&s)) goto done;
+     sqlite3_bind_int(s,1,teacher); sqlite3_bind_text(s,2,slot.owner,-1,SQLITE_TRANSIENT);
+     sqlite3_bind_text(s,3,slot.model,-1,SQLITE_TRANSIENT); sqlite3_bind_blob(s,4,slot.blob,slot.bytes,SQLITE_TRANSIENT);
+     sqlite3_bind_text(s,5,slot.mask,-1,SQLITE_TRANSIENT); sqlite3_bind_int(s,6,enabled); sqlite3_bind_int(s,7,slot.version);
+     if (sqlite3_step(s)!=SQLITE_DONE) goto done;
+     sqlite3_finalize(s); s=NULL;
+-    if (prepare(db,"INSERT INTO teacher_ai_audit(teacher_id,version,action,created_at) VALUES(?,?,?,unixepoch())",&s)) goto done;
++    if (prepare(db,"INSERT INTO teacher_ai_audit(teacher_id,version,action,created_at) VALUES(?,?,?,CAST(strftime('%s','now') AS INTEGER))",&s)) goto done;
+     sqlite3_bind_int(s,1,teacher); sqlite3_bind_int(s,2,slot.version);
+     sqlite3_bind_text(s,3,enabled ? "configure_or_enable" : "disable",-1,SQLITE_STATIC);
+     if (sqlite3_step(s)!=SQLITE_DONE) goto done;
+

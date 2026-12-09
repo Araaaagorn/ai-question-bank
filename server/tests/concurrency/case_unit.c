@@ -276,7 +276,7 @@ static void *session_worker(void *arg) {
     pthread_barrier_wait(&g_bar);
     for (int m = 0; m < SESS_PER_THREAD; m++) {
         char tok[SESSION_TOKEN_LEN + 1];
-        if (session_create(1000 + (int)tid, "student", "n", tok, sizeof(tok)) == 0) {
+        if (session_create(g_db, 1000 + (int)tid, "student", "n", tok, sizeof(tok)) == 0) {
             memcpy(g_tokens[tid][m], tok, sizeof(tok));
         } else {
             g_tokens[tid][m][0] = '\0';
@@ -286,6 +286,14 @@ static void *session_worker(void *arg) {
 }
 
 static int test_session_race(void) {
+    /* T2-A：会话表落在 SQLite，多线程共用一个 serialized 连接即可验证不丢失/不覆盖。 */
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(":memory:", &db,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                        NULL) != SQLITE_OK) return 1;
+    if (session_init(db, SESSION_TTL_SECONDS_DEFAULT) != 0) { sqlite3_close(db); return 1; }
+    g_db = db;
+
     pthread_barrier_init(&g_bar, NULL, SESS_THREADS);
     pthread_t th[SESS_THREADS];
     for (intptr_t i = 0; i < SESS_THREADS; i++)
@@ -312,8 +320,11 @@ static int test_session_race(void) {
     int valid = 0;
     for (int k = 0; k < nuniq; k++) {
         SessionInfo info;
-        if (session_lookup(uniq[k], &info) == 0 && info.user_id >= 1000) valid++;
+        if (session_lookup(g_db, uniq[k], &info) == 0 && info.user_id >= 1000) valid++;
     }
+
+    sqlite3_close(db);
+    g_db = NULL;
 
     int expected = SESS_THREADS * SESS_PER_THREAD;
     int ok = (valid == expected);

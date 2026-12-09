@@ -23,6 +23,8 @@
 #include "cJSON.h"
 #include "config.h"
 #include "db.h"
+#include "db_pool.h"
+#include "http_server.h"
 #include "kv_store.h"
 #include "ids.h"
 #include "exams.h"
@@ -221,7 +223,7 @@ static enum MHD_Result handle_register(struct MHD_Connection *conn,
 
     char token_buf[SESSION_TOKEN_LEN + 1];
     const char *token = NULL;
-    if (session_create(user_id, db_role ? db_role : "student",
+    if (session_create(db, user_id, db_role ? db_role : "student",
                        db_name ? db_name : username,
                        token_buf, sizeof(token_buf)) == 0)
         token = token_buf;
@@ -263,7 +265,7 @@ static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
     (void)body_len;
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(auth), &s_info) != 0)
+    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0)
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
     SessionInfo *s = &s_info;
     if (strcmp(s->role, "admin") != 0)
@@ -366,14 +368,54 @@ static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
     return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建用户响应失败");
 }
 
-/* GET /api/v1/health */
-static enum MHD_Result handle_health(struct MHD_Connection *conn) {
+/* GET /api/v1/health
+ * T2-D 可观测性：在原有 status/service 之上补充实例标识、运行时长、
+ * MHD 线程模型、DB 连接池水位、有效会话数与 AI 转发在途请求。
+ * 多实例部署时用 instance 字段区分是哪台进程应答的（nginx 轮询下会变化）。 */
+static enum MHD_Result handle_health(struct MHD_Connection *conn,
+                                     const AppConfig *cfg, sqlite3 *db) {
     cJSON *root = cJSON_CreateObject();
-    if (root == NULL)
+    cJSON *mhd = cJSON_CreateObject();
+    cJSON *db_obj = cJSON_CreateObject();
+    cJSON *ai = cJSON_CreateObject();
+    if (root == NULL || mhd == NULL || db_obj == NULL || ai == NULL) {
+        cJSON_Delete(root); cJSON_Delete(mhd); cJSON_Delete(db_obj); cJSON_Delete(ai);
         return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
                           "{\"error\":\"oom\"}");
+    }
+
     cJSON_AddStringToObject(root, "status", "ok");
     cJSON_AddStringToObject(root, "service", "ai-question-bank");
+    cJSON_AddStringToObject(root, "instance",
+                            cfg->instance_id != NULL ? cfg->instance_id : "unknown");
+    cJSON_AddNumberToObject(root, "uptime_s", (double)http_server_uptime_seconds());
+
+    cJSON_AddStringToObject(mhd, "mode", cfg->mhd_mode);
+    cJSON_AddNumberToObject(mhd, "threads", cfg->mhd_threads);
+    cJSON_AddNumberToObject(mhd, "connection_limit", cfg->mhd_connection_limit);
+    cJSON_AddItemToObject(root, "mhd", mhd);
+
+    DbPoolStats pool;
+    db_pool_stats(&pool);
+    cJSON_AddNumberToObject(db_obj, "pool_size", pool.size);
+    cJSON_AddNumberToObject(db_obj, "in_use", pool.in_use);
+    cJSON_AddNumberToObject(db_obj, "waits", (double)pool.waits);
+    cJSON_AddNumberToObject(db_obj, "acquire_failures", (double)pool.failures);
+    cJSON_AddNumberToObject(db_obj, "busy_events", (double)pool.busy_events);
+    cJSON_AddItemToObject(root, "db", db_obj);
+
+    int sessions = session_count_active(db);
+    cJSON_AddNumberToObject(root, "sessions_active", sessions < 0 ? 0 : sessions);
+
+    AiClientStats ai_stats;
+    ai_client_stats(&ai_stats);
+    cJSON_AddNumberToObject(ai, "instances", cfg->ai_service_instance_count);
+    cJSON_AddNumberToObject(ai, "handles", ai_stats.capacity);
+    cJSON_AddNumberToObject(ai, "in_flight", ai_stats.in_flight);
+    cJSON_AddNumberToObject(ai, "served", (double)ai_stats.served);
+    cJSON_AddNumberToObject(ai, "busy_rejections", (double)ai_stats.lease_misses);
+    cJSON_AddItemToObject(root, "ai", ai);
+
     char *body = cJSON_PrintUnformatted(root);
     enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, body);
     cJSON_free(body);
@@ -451,7 +493,7 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
 
     char token_buf[SESSION_TOKEN_LEN + 1];
     const char *token = NULL;
-    if (session_create(user_id, role ? role : "", name ? name : "",
+    if (session_create(db, user_id, role ? role : "", name ? name : "",
                        token_buf, sizeof(token_buf)) == 0)
         token = token_buf;
 
@@ -487,23 +529,23 @@ static enum MHD_Result handle_login(struct MHD_Connection *conn,
 }
 
 /* POST /api/v1/auth/logout */
-static enum MHD_Result handle_logout(struct MHD_Connection *conn) {
+static enum MHD_Result handle_logout(struct MHD_Connection *conn, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
                                                      "Authorization");
     const char *token = extract_bearer_token(auth);
     if (token != NULL) {
-        session_destroy(token);
+        session_destroy(db, token);
     }
     return reply_json(conn, MHD_HTTP_OK, "{\"status\":\"ok\"}");
 }
 
 /* GET /api/v1/auth/me */
-static enum MHD_Result handle_me(struct MHD_Connection *conn) {
+static enum MHD_Result handle_me(struct MHD_Connection *conn, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
                                                      "Authorization");
     const char *token = extract_bearer_token(auth);
     SessionInfo s_info;
-    if (session_lookup(token, &s_info) != 0) {
+    if (session_lookup(db, token, &s_info) != 0) {
         return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
     }
     SessionInfo *s = &s_info;
@@ -1099,7 +1141,7 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
                                         const AppConfig *cfg, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
+    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0) {
         return reply_json(conn, MHD_HTTP_UNAUTHORIZED,
                           "{\"error\":\"未登录或 token 已过期\"}");
     }
@@ -2057,7 +2099,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                     size_t body_len, const AppConfig *cfg, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(auth), &s_info) != 0) {
+    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0) {
         return reply_exam_error(conn, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
                                 "未登录或 token 已过期");
     }
@@ -2230,7 +2272,7 @@ static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char 
     (void)cfg;
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+    if (session_lookup(db, extract_bearer_token(authorization), &s_info) != 0)
         return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
     SessionInfo *session = &s_info;
     if (strcmp(method, "GET") != 0) return chat_method_error(conn, "GET");
@@ -2306,7 +2348,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
                                     size_t body_len, const AppConfig *cfg, sqlite3 *db) {
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(authorization), &s_info) != 0)
+    if (session_lookup(db, extract_bearer_token(authorization), &s_info) != 0)
         return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
     SessionInfo *session = &s_info;
     const int submit = strcmp(url, "/api/v1/chat") == 0;
@@ -2505,7 +2547,7 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     if (strcmp(method, "GET") == 0 &&
         strncmp(url, "/api/v1/health", 14) == 0 &&
         (url[14] == '\0' || url[14] == '?')) {
-        return handle_health(conn);
+        return handle_health(conn, cfg, db);
     }
 
     /* POST /api/v1/auth/login */
@@ -2529,13 +2571,13 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     /* POST /api/v1/auth/logout */
     if (strcmp(method, "POST") == 0 &&
         strcmp(url, "/api/v1/auth/logout") == 0) {
-        return handle_logout(conn);
+        return handle_logout(conn, db);
     }
 
     /* GET /api/v1/auth/me */
     if (strcmp(method, "GET") == 0 &&
         strcmp(url, "/api/v1/auth/me") == 0) {
-        return handle_me(conn);
+        return handle_me(conn, db);
     }
 
     /* GET /api/v1/ai/access：统一 AI 授权查询（来自 PR #14） */

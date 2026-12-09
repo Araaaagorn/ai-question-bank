@@ -38,7 +38,16 @@ export function createApp(config: Config) {
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
       if (url.pathname === '/health' && request.method === 'GET') {
-        json(response, 200, { status: 'ok', service: 'pi-ai-service', mode: config.mock ? 'mock' : 'real' });
+        // T2-D：多实例部署时用 instance 区分应答进程；jobs 暴露本进程队列水位。
+        json(response, 200, {
+          status: 'ok',
+          service: 'pi-ai-service',
+          mode: config.mock ? 'mock' : 'real',
+          instance: config.instanceId,
+          uptime_s: Math.floor(process.uptime()),
+          concurrency: config.concurrency,
+          jobs: jobs.stats(),
+        });
         return;
       }
       if (!authenticated(request, config.serviceToken)) throw new ApiError(401, 'UNAUTHORIZED', '服务凭证无效');

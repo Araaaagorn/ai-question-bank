@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <sqlite3.h>
 
@@ -205,13 +206,30 @@ int db_init(const char *path) {
         "  created_at TEXT NOT NULL DEFAULT (datetime('now'))"
         ");";
 
+    /* T2-C：多个 C 实例可能同时启动并建表，默认 busy_timeout=0 会直接返回
+     * SQLITE_BUSY 让实例起不来。给初始化连接设置忙等，并对 BUSY/LOCKED 做有限重试。 */
+    sqlite3_busy_timeout(db, 5000);
     char *err = NULL;
-    rc = sqlite3_exec(db, schema, NULL, NULL, &err);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr, "✘ 建表失败: %s\n", err != NULL ? err : "unknown");
+    for (int attempt = 0; ; attempt++) {
+        err = NULL;
+        rc = sqlite3_exec(db, schema, NULL, NULL, &err);
+        if (rc == SQLITE_OK) break;
+        int busy = (rc == SQLITE_BUSY || rc == SQLITE_LOCKED);
+        fprintf(stderr, "✘ 建表失败（第 %d 次）: %s%s\n", attempt + 1,
+                err != NULL ? err : "unknown", busy ? "，稍后重试" : "");
         sqlite3_free(err);
+        if (!busy || attempt >= 4) {
+            sqlite3_close(db);
+            return rc;
+        }
         sqlite3_close(db);
-        return rc;
+        struct timespec pause = {0, 200 * 1000 * 1000};  /* 200ms */
+        nanosleep(&pause, NULL);
+        if (sqlite3_open(path, &db) != SQLITE_OK) {
+            sqlite3_close(db);
+            return SQLITE_CANTOPEN;
+        }
+        sqlite3_busy_timeout(db, 5000);
     }
 
     sqlite3_close(db);

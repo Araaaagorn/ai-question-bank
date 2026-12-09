@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <microhttpd.h>
@@ -15,6 +16,13 @@
 #include "routes.h"
 
 static volatile sig_atomic_t g_stop = 0;
+static time_t g_started_at = 0;
+
+long http_server_uptime_seconds(void) {
+    if (g_started_at == 0) return 0;
+    time_t now = time(NULL);
+    return now > g_started_at ? (long)(now - g_started_at) : 0;
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -198,6 +206,7 @@ int http_server_start(const AppConfig *cfg) {
 
     fprintf(stderr, "[http] mode=%s workers=%u connection_limit=%u\n",
             cfg->mhd_mode, threads, cfg->mhd_connection_limit);
+    g_started_at = time(NULL);
     fprintf(stderr, "✔ HTTP 服务运行中: http://0.0.0.0:%d （Ctrl+C 停止）\n", cfg->port);
     while (!g_stop) sleep(1);
 

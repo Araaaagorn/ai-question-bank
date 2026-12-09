@@ -88,6 +88,37 @@ invalid:
     return fallback;
 }
 
+/* 解析 AI_SERVICE_URLS（逗号分隔的 http(s) 基地址）。
+ * 只接受 http:// 或 https:// 前缀，非法项忽略并只记一条日志（不打印原始值）。
+ * 返回有效项个数；调用方保证至少退回单实例 AI_SERVICE_URL。 */
+static int split_instance_urls(const char *raw, const char **out, int max) {
+    int count = 0;
+    const char *p = raw;
+    while (p != NULL && *p != '\0' && count < max) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        size_t len = (size_t)(p - start);
+        while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) len--;
+        if (len == 0 || len > 255) {
+            fprintf(stderr, "[config] AI_SERVICE_URLS 含空项或超长项，已忽略\n");
+            continue;
+        }
+        char *item = malloc(len + 1);
+        if (item == NULL) break;
+        memcpy(item, start, len);
+        item[len] = '\0';
+        if (strncmp(item, "http://", 7) == 0 || strncmp(item, "https://", 8) == 0) {
+            out[count++] = item;
+        } else {
+            fprintf(stderr, "[config] AI_SERVICE_URLS 含非 http(s) 项，已忽略\n");
+            free(item);
+        }
+    }
+    return count;
+}
+
 AppConfig config_load(void) {
     const char *skip_env = getenv("AQB_SKIP_ENV_FILE");
     if (skip_env == NULL || strcmp(skip_env, "1") != 0) load_env_file();
@@ -133,5 +164,35 @@ AppConfig config_load(void) {
         cfg.db_pool_size = cfg.mhd_threads;
     }
     cfg.sqlite_busy_timeout_ms = timeout_ms("SQLITE_BUSY_TIMEOUT_MS", 5000L);
+
+    /* 多实例部署（T2-0 D8） */
+    cfg.session_ttl_seconds = (long)env_int_range("SESSION_TTL_HOURS", 24, 1, 720) * 3600L;
+
+    {
+        static char instance_buf[48];
+        const char *instance = getenv("INSTANCE_ID");
+        if (instance != NULL && instance[0] != '\0' && strlen(instance) <= 32) {
+            cfg.instance_id = instance;
+        } else {
+            snprintf(instance_buf, sizeof(instance_buf), "port-%d", cfg.port);
+            cfg.instance_id = instance_buf;
+        }
+    }
+
+    /* T2-B：AI 服务多实例。AI_SERVICE_URLS 为空时退回单实例 AI_SERVICE_URL。 */
+    {
+        const char *urls = getenv("AI_SERVICE_URLS");
+        if (urls != NULL && urls[0] != '\0') {
+            cfg.ai_service_instance_count =
+                split_instance_urls(urls, cfg.ai_service_instances, AIQB_MAX_AI_INSTANCES);
+            if (cfg.ai_service_instance_count == 0)
+                fprintf(stderr, "[config] AI_SERVICE_URLS 无有效项；退回 AI_SERVICE_URL\n");
+        }
+        if (cfg.ai_service_instance_count == 0) {
+            cfg.ai_service_instances[0] = cfg.ai_service_url;
+            cfg.ai_service_instance_count = 1;
+        }
+    }
+
     return cfg;
 }

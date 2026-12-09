@@ -1,6 +1,7 @@
 export interface Config {
   host: string;
   port: number;
+  instanceId: string;
   serviceToken: string;
   mock: boolean;
   mockDelayMs: number;
@@ -49,6 +50,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     host: env.AI_SERVICE_HOST ?? '127.0.0.1',
     port: integer(env, 'AI_SERVICE_PORT', 8001, 0, 65535),
+    instanceId: env.INSTANCE_ID && env.INSTANCE_ID.length <= 32
+      ? env.INSTANCE_ID
+      : `port-${env.AI_SERVICE_PORT ?? '8001'}`,
     serviceToken, mock, apiKey, baseUrl, model, routingMode,
     mockDelayMs: integer(env, 'AI_MOCK_DELAY_MS', 40, 0, 30000),
     timeoutMs: integer(env, 'AI_TIMEOUT_MS', 30000, 50, 120000),

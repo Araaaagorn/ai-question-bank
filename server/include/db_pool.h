@@ -16,4 +16,18 @@ void db_release(sqlite3 *db);
 
 /* 关闭连接池（进程退出时，main.c 收尾）。 */
 void db_pool_close(void);
+
+/* 运行期统计（T2-D 可观测性）。
+ * waits：因池内无空闲连接而进入等待的次数（并发水位指标）；
+ * failures：等待超时后返回 NULL 的次数（业务层 503）；
+ * busy_events：SQLite 层写锁冲突、busy handler 被调用的累计次数。 */
+typedef struct {
+    int                size;
+    int                in_use;
+    unsigned long      waits;
+    unsigned long      failures;
+    unsigned long long busy_events;
+} DbPoolStats;
+
+void db_pool_stats(DbPoolStats *out);
 #endif

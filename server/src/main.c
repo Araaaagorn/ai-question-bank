@@ -12,6 +12,7 @@
 #include "ai_client.h"
 #include "teacher_api.h"
 #include "exams.h"
+#include "auth.h"
 
 int main(void) {
     /* ids.c 的原子取号依赖 SQLite >= 3.35（RETURNING 语法）。启动时提前校验并明确
@@ -89,6 +90,13 @@ int main(void) {
 
     if (exams_init(db) != 0) {
         fprintf(stderr, "✘ 试卷存储初始化失败\n");
+        db_release(db); db_pool_close(); return 1;
+    }
+
+    /* 会话存储（T2-A）：sessions 表建表 + 启动期清理过期会话。
+     * 会话从此跨进程共享，nginx 后面的多个 C 实例登录态一致。 */
+    if (session_init(db, cfg.session_ttl_seconds) != 0) {
+        fprintf(stderr, "✘ 会话存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;
     }
 

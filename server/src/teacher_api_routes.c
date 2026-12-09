@@ -55,7 +55,7 @@ static cJSON *parse(const char *body,size_t length,const char *first,const char 
 enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,const char *method,
                                   const char *body,size_t length,const AppConfig *cfg, sqlite3 *db) {
     SessionInfo s_info;
-    if (session_lookup(extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
+    if (session_lookup(db, extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
         return error_json(conn,401,"UNAUTHORIZED");
     SessionInfo *session=&s_info;
     if (!strcmp(url,"/api/v1/ai/access")) {
