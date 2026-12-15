@@ -26,10 +26,12 @@ body {
 }
 .navbar-inner {
   max-width: 800px; margin: 0 auto;
-  display: flex; align-items: center; height: 48px; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; min-height: 48px; gap: 8px; padding: 8px 0;
 }
 .navbar-brand { font-weight: 700; font-size: 17px; margin-right: auto; }
-.navbar-user { font-size: 14px; color: #d1d5db; }
+.navbar-user { font-size: 14px; color: #d1d5db; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 10em; }
+.navbar a.btn { background: #e5e7eb; color: #1f2937; text-decoration: none; }
+.navbar a.btn:hover { background: #d1d5db; }
 #logoutBtn { background: #374151; color: #fff; border: 1px solid #4b5563; cursor: pointer; }
 #logoutBtn:hover { background: #4b5563; }
 
@@ -105,6 +107,32 @@ body {
 .btn-secondary.active { background: #c7d2fe; border-color: #818cf8; }
 .btn-danger { background: #ef4444; color: #fff; }
 .btn-danger:hover { background: #dc2626; }
+
+/* ── 个人中心、用户管理与审计 ── */
+#page-accounts .container { max-width: 1000px; }
+#page-accounts a.btn { text-decoration: none; }
+#page-accounts .btn:disabled { opacity: .55; cursor: not-allowed; }
+.account-card {
+  background: #fff; color: #1f2937; border: 0; border-radius: 10px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.06); padding: 18px; margin-bottom: 14px;
+  overflow-wrap: anywhere; font-size: 14px;
+}
+.account-card h3, .account-card summary { font-size: 16px; font-weight: 600; }
+.account-card summary { cursor: pointer; }
+.account-card p:not(:empty) { margin: 12px 0; line-height: 1.6; }
+.account-card p[role=status] { font-size: 14px; }
+.account-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.account-row + .account-row, .account-row + form, #createUserForm, #accountTable + .account-row { margin-top: 16px; }
+.account-row .form-group { flex: 1 1 180px; min-width: 0; margin: 0; }
+.account-row .btn:not(.btn-sm) { min-height: 40px; }
+#userDialog { max-width: min(600px, 95vw); margin: auto; }
+#userDialog::backdrop { background: rgba(15,23,42,.45); }
+#userDialogTitle, #accountTotal { margin-right: auto; align-self: center; }
+#accountTable { overflow-x: auto; }
+#accountTable table { width: 100%; border-collapse: collapse; text-align: left; }
+#accountTable th { background: #f3f4f6; color: #374151; white-space: nowrap; }
+#accountTable td, #accountTable th { padding: 10px; border-bottom: 1px solid #e5e7eb; }
+#accountTable td { min-width: 5em; max-width: 18em; }
 
 /* ── Questions List ── */
 .q-manage-bar { margin: 12px 0; }
@@ -293,7 +321,7 @@ body {
   .msg { max-width: 90%; }
   .chat-header h2 { font-size: 14px; }
   .container { padding: 12px; }
-  .navbar-inner { padding: 0 8px; gap: 8px; }
+  .navbar-inner { padding: 8px 0; gap: 6px; }
   .navbar-user { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
   .q-card { padding: 14px 14px; }
   .chat-input-bar { padding: 10px; gap: 6px; }
