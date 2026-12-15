@@ -19,6 +19,10 @@ Phase 2 ─ API 集成测试（启动 server）
   └─ 停止 server、清理数据库
 ```
 
+## 投稿与审核
+
+`questions/case_unit_submissions.sh` 在第一阶段自行启动两个 C 进程，共享临时数据库，使用系统分配的端口。测试会向临时库写入旧稿、复核记录及故障触发器。单独执行前先在仓库根目录运行 `make -C server build`，然后执行 `python3 -EB server/tests/questions/check_submissions.py`。大并发压测另见 [投稿接口与验收](../../docs/submissions.md)。
+
 ## 运行测试
 
 ```bash
@@ -110,7 +114,7 @@ tests/
 ├── auth/          # 认证相关 API 测试
 ├── health/        # 健康检查测试
 ├── kv/            # kv_store 单元测试（case_unit.c + case_unit.sh）
-├── questions/     # 题目接口回归（+ check_api.py / db_test.c）
+├── questions/     # 题目接口及投稿回归（check_api.py / db_test.c / check_submissions.py）
 ├── exams/         # 试卷存储层单元测试 + 接口回归（+ check_exams.py）
 ├── export/        # 试卷导出回归（PDF/MD/LaTeX/DOCX + 策略）
 ├── chat/          # AI 对话链路回归（需临时 Pi Mock）

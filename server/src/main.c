@@ -12,6 +12,7 @@
 #include "ai_client.h"
 #include "teacher_api.h"
 #include "exams.h"
+#include "submissions.h"
 #include "auth.h"
 
 int main(void) {
@@ -85,6 +86,11 @@ int main(void) {
 
     if (teacher_api_init(db) != 0) {
         fprintf(stderr,"教师API存储初始化失败\n");
+        db_release(db); db_pool_close(); return 1;
+    }
+
+    if (submissions_init(db) != 0) {
+        fprintf(stderr, "投稿存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;
     }
 
