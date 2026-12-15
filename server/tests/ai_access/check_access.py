@@ -68,6 +68,15 @@ assert request('/api/v1/chat/'+job['job_id'],'DELETE',token=student)[0] == 200
 assert request('/api/v1/chat/'+job['job_id'],token=teacher)[0] == 404
 assert request('/api/v1/chat/'+job['job_id'],'DELETE',token=teacher)[0] == 404
 
+# 真实 Pi 回执和 CLI 触发器进入统一审计，轮询、重复读取不能重复计数。
+status,logs=request('/api/v1/admin/audit-logs?module=ai&actor_id=3', token=admin)
+assert status == 200
+events = [row for row in logs["logs"] if row["target_id"] == job["job_id"]]
+assert len([row for row in events if row["action"] == "submit"]) == 1
+assert len([row for row in events if row["action"] in ("succeeded","failed","cancelled")]) == 1
+status,logs=request('/api/v1/admin/audit-logs?module=ai_access', token=admin)
+assert status == 200 and [row["action"] for row in logs["logs"][:2]] == ["revoke","grant"]
+
 future=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=1)).replace(microsecond=0).isoformat()
 granted=operator('grant',extra=('--expires-at',future))
 assert request('/api/v1/ai/access',token=student)[1]['ai_access'] == granted['ai_access']

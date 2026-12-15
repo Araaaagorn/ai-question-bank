@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -22,7 +23,7 @@
 #define SESSION_PURGE_INTERVAL 16
 
 static long g_ttl_seconds = SESSION_TTL_SECONDS_DEFAULT;
-static int g_create_counter = 0;
+static _Atomic unsigned g_create_counter = 0;
 
 /* AI 授权依赖会话身份，使用密码学随机数；随机源失败时拒绝创建。 */
 static int generate_token(char *buf, size_t len) {
@@ -86,13 +87,7 @@ int session_lookup(sqlite3 *db, const char *token, SessionInfo *out) {
     int rc = session_store_read(db, token, now, &out->user_id,
                                 out->role, sizeof(out->role),
                                 out->name, sizeof(out->name));
-    if (rc == 1) return 0;
-    if (rc == 0) {
-        /* 惰性失效：命中已过期记录时置 active=0，与改造前语义一致。
-         * 多实例下这一步是幂等的 UPDATE，谁先到谁生效。 */
-        (void)session_store_deactivate_expired(db, token, now);
-    }
-    return -1;
+    return rc == 1 ? 0 : -1;
 }
 
 void session_destroy(sqlite3 *db, const char *token) {

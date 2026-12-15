@@ -27,6 +27,8 @@ char *db_query_password_hash(sqlite3 *db, const char *username);
 /* 创建新用户，name 默认同 username。
  * role 为 NULL 时默认使用 "student"。
  * 返回 0 成功；1 用户名已存在；-1 其他错误。 */
+int db_create_named_user(sqlite3 *db, const char *username, const char *hash,
+                         const char *role, const char *name);
 int db_create_user(sqlite3 *db, const char *username,
                    const char *password_hash, const char *role);
 

@@ -79,11 +79,12 @@ elif mode == 'validation':
     assert request('/api/v1/chat', 'POST', token=token, raw=b'x' * 65537)[0] == 413
     print('PASS: 鉴权、非法字段/ID、重复字段、媒体类型和请求大小')
 elif mode == 'isolation':
-    status, job = request('/api/v1/chat', 'POST', message, token)
-    assert status == 202
+    # 登录含 Argon2id 计算，先准备第二个身份和 CLI 授权，避免占用模拟任务的 200 ms 窗口。
     other = login('admin')
     subprocess.run([sys.executable,'../scripts/ai_access.py','--db',os.environ['DATABASE_PATH'],'grant',
                    '--username','admin','--reason','ownership regression fixture'],check=True,stdout=subprocess.DEVNULL)
+    status, job = request('/api/v1/chat', 'POST', message, token)
+    assert status == 202
     assert request('/api/v1/chat/' + job['job_id'], token=other)[0] == 404
     assert request('/api/v1/chat/' + job['job_id'], 'DELETE', token=other)[0] == 404
     assert request('/api/v1/chat', 'POST', {**message,
