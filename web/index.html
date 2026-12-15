@@ -13,8 +13,9 @@
       <span class="navbar-brand">AI+题库</span>
       <span class="navbar-user" id="userInfo"></span>
       <button class="btn btn-sm" id="examsNavBtn" onclick="app.openExams()">试卷</button>
-      <button class="btn btn-sm hidden" id="questionSubmitNavBtn" onclick="app.openQuestionSubmit()">投稿</button>
-      <button class="btn btn-sm hidden" id="reviewNavBtn" onclick="app.openReview()">审核</button>
+      <a class="btn btn-sm btn-secondary hidden" id="questionSubmitNavBtn" href="#question-submit">投稿</a>
+      <a class="btn btn-sm btn-secondary hidden" id="mySubmissionsNavBtn" href="#submissions">我的投稿</a>
+      <a class="btn btn-sm btn-secondary hidden" id="reviewNavBtn" href="#review">审核</a>
       <button class="btn btn-sm hidden" id="teacherApiNavBtn" onclick="app.openTeacherApi()">AI 配置</button>
       <button class="btn btn-sm" id="logoutBtn" onclick="app.logout()">退出</button>
     </div>
@@ -132,13 +133,22 @@
     </div>
   </div>
 
-  <!-- ====== 学生投稿页 ====== -->
+  <!-- ====== 新题、修改建议、驳回重提与修改后通过共用一套表单 ====== -->
   <div id="page-question-submit" class="page hidden">
     <div class="container">
-      <h2>投稿新题目</h2>
-      <div id="questionSubmitMsg" class="form-hint is-ok hidden"></div>
-      <div id="questionSubmitError" class="error-box hidden"></div>
-      <form id="questionSubmitForm" onsubmit="return false">
+      <div class="submission-header">
+        <h2 id="questionSubmitTitle">投稿新题目</h2>
+        <a href="#questions">返回题库</a>
+      </div>
+      <div id="questionSubmitMsg" role="status" class="question-detail hidden"></div>
+      <div id="questionSubmitError" role="alert" class="error-box hidden"></div>
+      <form id="questionSubmitForm" class="question-detail hidden" onsubmit="return false">
+        <div class="form-group" id="qsTeacherGroup">
+          <label for="qsTeacher">目标教师</label>
+          <select id="qsTeacher"></select>
+          <p class="submission-hint">想要修改已有题目？请在<a href="#questions">题库</a>中选择「建议修改」。</p>
+        </div>
+        <div id="qsContext" class="submission-context hidden"></div>
         <div class="form-group">
           <label for="qsContent">题干</label>
           <textarea id="qsContent" rows="4" required></textarea>
@@ -155,7 +165,7 @@
         </div>
         <div class="form-group">
           <label for="qsAnswer">答案</label>
-          <input type="text" id="qsAnswer" placeholder="选择题填选项 label（如 A），简答题填文本" required />
+          <textarea id="qsAnswer" rows="2" placeholder="选择题填选项标号（如 A），简答题填文本" required></textarea>
         </div>
         <div class="form-group">
           <label for="qsAnalysis">解析</label>
@@ -165,29 +175,58 @@
           <label for="qsKnowledge">知识点（用逗号分隔）</label>
           <input type="text" id="qsKnowledge" placeholder="例如：一元一次方程, 等式性质" />
         </div>
+        <div class="form-group hidden" id="qsCommentGroup">
+          <label for="qsComment">审核意见</label>
+          <textarea id="qsComment" rows="2" placeholder="可以向学生说明修改内容"></textarea>
+        </div>
         <div class="form-actions">
           <button type="button" class="btn btn-primary" id="questionSubmitBtn">提 交</button>
-          <button type="button" class="btn btn-secondary" id="questionSubmitCancelBtn">返回题库</button>
+          <button type="button" class="btn btn-secondary" id="questionSubmitCancelBtn">取消</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- ====== 教师审核队列页（teacher 可审；admin 只读） ====== -->
+  <!-- ====== 本人投稿与审核队列（教师可审，管理员只读） ====== -->
   <div id="page-review" class="page hidden">
     <div class="container">
-      <h2>审核学生提交</h2>
-      <div class="q-manage-bar">
+      <div class="submission-header">
+        <h2 id="reviewTitle">审核学生投稿</h2>
+        <a id="reviewBack" href="#questions">返回题库</a>
+      </div>
+      <details class="question-detail hidden" id="reviewPolicy">
+        <summary>我的投稿设置</summary>
+        <p class="submission-hint">仅影响投给你的新题及对你名下题目的建议。公共队列始终需要人工审核。</p>
+        <fieldset id="reviewPolicyFields" disabled>
+          <label><input id="reviewAllow" type="checkbox" /> 接受学生投稿</label>
+          <label><input id="reviewRequire" type="checkbox" /> 通过教师审核后才发布</label>
+          <button class="btn btn-sm btn-primary" onclick="ReviewPage.savePolicy()">保存设置</button>
+        </fieldset>
+        <p class="submission-hint">取消教师审核后，符合条件的投稿将自动发布。等待内容复核的投稿不会自动入库。</p>
+        <p class="form-hint" id="reviewPolicyMsg" role="status"></p>
+      </details>
+      <div class="q-manage-bar" id="reviewFilters">
+        <button class="btn btn-sm btn-secondary" id="reviewTabAll" onclick="ReviewPage.switchStatus('')">全部</button>
         <button class="btn btn-sm btn-secondary active" id="reviewTabPending" onclick="ReviewPage.switchStatus('pending')">待审核</button>
+        <button class="btn btn-sm btn-secondary" id="reviewTabApproved" onclick="ReviewPage.switchStatus('approved')">已通过</button>
         <button class="btn btn-sm btn-secondary" id="reviewTabRejected" onclick="ReviewPage.switchStatus('rejected')">已驳回</button>
+        <form class="submission-filter" id="reviewStudentFilter" onsubmit="ReviewPage.filterStudent();return false">
+          <input id="reviewStudent" aria-label="学生编号" placeholder="学生编号" type="number" min="1" step="1" />
+          <button class="btn btn-sm btn-secondary">筛选</button>
+        </form>
       </div>
       <div id="reviewLoading" class="loading">加载中...</div>
-      <div id="reviewError" class="error-box hidden">
+      <div id="reviewError" class="error-box hidden" role="alert">
         <span id="reviewErrorText"></span>
-        <button class="btn btn-sm btn-secondary" onclick="ReviewPage.load()">重试</button>
+        <button class="btn btn-sm btn-secondary" onclick="ReviewPage.load()">重新加载</button>
       </div>
-      <p id="reviewMsg" class="form-hint is-ok hidden"></p>
+      <p id="reviewMsg" class="form-hint is-ok hidden" role="status"></p>
       <div id="reviewList" class="questions-list"></div>
+      <div id="reviewPager" class="submission-pager hidden">
+        <button class="btn btn-sm btn-secondary" id="reviewPrev" onclick="ReviewPage.move(-1)">上一页</button>
+        <span id="reviewCount"></span>
+        <button class="btn btn-sm btn-secondary" id="reviewNext" onclick="ReviewPage.move(1)">下一页</button>
+      </div>
     </div>
   </div>
 

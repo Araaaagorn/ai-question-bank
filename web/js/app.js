@@ -49,10 +49,26 @@ function route() {
   $('userInfo').textContent = user ? (user.name || user.username) : '';
   /* 「AI 配置」入口只对教师显示：该接口对 student/admin 一律 403 */
   $('teacherApiNavBtn').classList.toggle('hidden', !(user && user.role === 'teacher'));
-  /* 「投稿」对登录用户开放（student 提交进待审队列，teacher/admin 直接生效）；
-   * 「审核」队列对 teacher/admin 可查（POST /review 仅 teacher，admin 只读） */
+  /* 教师与管理员保留直接建题入口。只有教师可以处理投稿。 */
   $('questionSubmitNavBtn').classList.toggle('hidden', !user);
+  $('questionSubmitNavBtn').textContent = user && user.role === 'student' ? '投稿' : '建题';
+  $('questionSubmitNavBtn').href = user?.role === 'student' ? '#question-submit' : '#question-form/new';
+  $('mySubmissionsNavBtn').classList.toggle('hidden', user?.role !== 'student');
   $('reviewNavBtn').classList.toggle('hidden', !(user && (user.role === 'teacher' || user.role === 'admin')));
+
+  const submissionRoute = /^#(question-submit|submissions|review)(?:\/([1-9]\d*))?$/.exec(hash);
+  if (submissionRoute) {
+    const [, page, rawId] = submissionRoute;
+    const id = rawId ? Number(rawId) : null;
+    if (rawId && !Number.isSafeInteger(id)) return navigate('#questions');
+    if (page === 'question-submit') {
+      if (user?.role === 'student') QuestionSubmitPage.show({ targetId: id });
+      else navigate('#question-form/new');
+    } else {
+      ReviewPage.show({ mine: page === 'submissions', id });
+    }
+    return;
+  }
 
   if (hash === '#questions') {
     QuestionsPage.show();
@@ -62,10 +78,6 @@ function route() {
   } else if (hash.startsWith('#question-form/')) {
     const id = hash.split('/').slice(1).join('/');
     QuestionFormPage.show(id);
-  } else if (hash === '#question-submit') {
-    QuestionSubmitPage.show();
-  } else if (hash === '#review') {
-    ReviewPage.show();
   } else if (hash === '#exams') {
     ExamsPage.show();
   } else if (hash.startsWith('#exam-form/')) {
@@ -119,15 +131,6 @@ window.app = {
   /* ── 试卷 ── */
   openExams() {
     navigate('#exams');
-  },
-
-  /* ── 投稿与审核 ── */
-  openQuestionSubmit() {
-    navigate('#question-submit');
-  },
-
-  openReview() {
-    navigate('#review');
   },
 
   reloadExams() {
