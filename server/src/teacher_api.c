@@ -9,6 +9,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include "teacher_api.h"
+#include "account_identity.h"
 
 #define UNAVAILABLE "AI_API_UNAVAILABLE"
 #define CRYPTO_UNAVAILABLE "AI_CREDENTIALS_UNAVAILABLE"
@@ -46,9 +47,7 @@ static pthread_mutex_t g_teacher_txn_lock = PTHREAD_MUTEX_INITIALIZER;
 /* 唯一、规范的ID和现存角色，从可信账号表解析，不信任提交的归属字段。 */
 static int identity(sqlite3 *db, int id, const char *role, char owner[1024]) {
     sqlite3_stmt *s = NULL;
-    if (id <= 0 || prepare(db,"SELECT u.key_name FROM users u WHERE u.value_name='id' AND u.value=CAST(? AS TEXT) "
-        "AND EXISTS(SELECT 1 FROM users r WHERE r.key_name=u.key_name AND r.value_name='role' AND r.value=?) "
-        "AND (SELECT count(*) FROM users i WHERE i.value_name='id' AND i.value=u.value)=1",&s)) return -1;
+    if (id <= 0 || prepare(db, ACTIVE_IDENTITY_SQL("?1", "?2"), &s)) return -1;
     sqlite3_bind_int(s,1,id); sqlite3_bind_text(s,2,role,-1,SQLITE_STATIC);
     int rc=sqlite3_step(s), ok=0;
     if (rc==SQLITE_ROW) {

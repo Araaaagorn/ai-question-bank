@@ -89,7 +89,8 @@ typedef struct {
     const unsigned char *json;
     size_t position;
 } error;
-/* C11: concurrent route/I/O parsers keep their own error location. */
+/* AIQB: MHD workers parse unrelated requests concurrently; C11 concurrent
+   route/I/O parsers keep their own error location. */
 static _Thread_local error global_error = { NULL, 0 };
 
 CJSON_PUBLIC(const char *) cJSON_GetErrorPtr(void)

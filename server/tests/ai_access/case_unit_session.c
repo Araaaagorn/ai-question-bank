@@ -19,6 +19,9 @@ int main(void) {
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
     assert(session_init(db, SESSION_TTL_SECONDS_DEFAULT) == 0);
 
+    assert(sqlite3_exec(db, "CREATE TABLE users(key_name TEXT,value_name TEXT,value TEXT);"
+                            "INSERT INTO users VALUES ('a','id','1'),('a','role','student'),"
+                            "('b','id','2'),('b','role','student')", NULL, NULL, NULL) == SQLITE_OK);
     char first_buf[SESSION_TOKEN_LEN + 1];
     /* 随机源失败 → 拒绝创建 */
     assert(session_create(db, 1, "student", "first", first_buf, sizeof(first_buf)) != 0);
@@ -40,6 +43,13 @@ int main(void) {
     assert(strcmp(saved, second_buf) != 0);
     SessionInfo info2;
     assert(session_lookup(db, second_buf, &info2) == 0 && info2.user_id == 2);
+    /* 即使旧库中残留会话，禁用和过期角色也不能通过鉴权。 */
+    assert(sqlite3_exec(db, "INSERT INTO users VALUES('a','status','disabled')", NULL, NULL, NULL) == SQLITE_OK);
+    assert(session_lookup(db, saved, &info) != 0);
+    assert(sqlite3_exec(db, "UPDATE users SET value='active' WHERE value_name='status';"
+                            "UPDATE users SET value='teacher' WHERE key_name='a' AND value_name='role'",
+                            NULL, NULL, NULL) == SQLITE_OK);
+    assert(session_lookup(db, saved, &info) != 0);
     /* 登出后立即失效（跨实例共享的同一张表） */
     session_destroy(db, saved);
     SessionInfo info3;

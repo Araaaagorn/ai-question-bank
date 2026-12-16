@@ -200,7 +200,7 @@ static int register_namespace(sqlite3 *db, const char *ns) {
  * @param ns  namespace 名称。
  * @return int  0 成功；-1 失败。
  */
-static int ensure_table(sqlite3 *db, const char *ns) {
+int kv_ensure_namespace(sqlite3 *db, const char *ns) {
     const char *safe = safe_table_name(ns);
     if (safe[0] == '\0') {
         fprintf(stderr, "✘ kv: 无效 namespace 名称: '%s'\n", ns);
@@ -267,7 +267,7 @@ int kv_set(sqlite3 *db, const char *namespace,
         return -1;
     }
 
-    if (ensure_table(db, namespace) != 0) return -1;
+    if (kv_ensure_namespace(db, namespace) != 0) return -1;
 
     const char *safe = safe_table_name(namespace);
     char sql[512];
@@ -291,7 +291,7 @@ int kv_set(sqlite3 *db, const char *namespace,
         return -1;
     }
 
-    KV_DEBUG("SET %s/%s/%s = '%s'", namespace, key, value_name, value);
+    KV_DEBUG("SET %s/%s/%s", namespace, key, value_name);
     return 0;
 }
 
