@@ -333,3 +333,10 @@ try {
 客户端示例见examples/teacher-api-client.mjs：getTeacherApi、replaceTeacherApi、setTeacherApiEnabled、getQuestionAiAccess；解题继续使用sendPiChat。页面只负责显隐，服务端会再次鉴权和扣次。现有web业务页面由前端同学接入，本次未修改。
 
 完整请求/响应、加密主密钥、默认模式变更、演示题归属admin限制和未实现范围见[teacher-api.md](teacher-api.md)。
+
+
+## C 侧异步排队（T3-A）
+
+提交、轮询与取消的路径、状态码和响应字段沿用本档案。C 内部采用有界异步 HTTP 队列，队列满返回 503 AI_BUSY，排队和网络执行共用 AI_REQUEST_TIMEOUT_MS 预算。503/504 或网络断开时保留已知 job_id；POST 结果不确定时避免自动重复提交。前端取消 HTTP 请求不保证取消已被 Pi 接受的模型任务，仍通过已有 DELETE job 接口取消已知任务。
+
+查看 [T3-A 运行与额度边界](t3a-async-chat.md) 获取配置、停机、退次和进程内队列限制。

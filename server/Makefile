@@ -10,7 +10,7 @@ CFLAGS ?= -O2 -Wall -Wextra -std=c11 -Iinclude -Ithird_party
 LDLIBS := -lmicrohttpd -lcurl -lsqlite3 -lpthread -lm -lcrypto -l:libargon2.so.1
 
 BIN := ai-question-bank-server
-SRCS := src/main.c src/config.c src/db.c src/password.c src/accounts.c src/account_routes.c src/audit.c src/db_pool.c src/http_server.c src/routes.c src/ai_client.c src/ai_access.c src/teacher_api.c src/teacher_api_routes.c src/auth.c src/session_store.c src/kv_store.c src/exams.c src/export.c src/ids.c third_party/cJSON.c
+SRCS := src/main.c src/config.c src/db.c src/password.c src/accounts.c src/account_routes.c src/audit.c src/db_pool.c src/http_server.c src/routes.c src/ai_client.c src/ai_transfer.c src/chat_executor.c src/ai_access.c src/teacher_api.c src/teacher_api_routes.c src/auth.c src/session_store.c src/kv_store.c src/exams.c src/export.c src/ids.c third_party/cJSON.c
 
 .PHONY: install lint test build run clean
 

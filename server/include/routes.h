@@ -8,6 +8,22 @@
 
 #include "config.h"
 
+typedef struct {
+    int ready;
+    int user_id;
+    char method[8];
+    char path[96];
+    char *payload;
+    sqlite3_int64 charge_id;
+} ChatProxyRequest;
+
+/* Prepares an immutable internal request. Validation failures are replied to
+ * immediately with ready=0. Caller owns payload and must cleanse before free. */
+enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
+    const char *method, const char *body, size_t body_len, const AppConfig *cfg,
+    sqlite3 *db, ChatProxyRequest *out);
+int route_chat_rejected(int status, const char *response);
+
 /* 请求分发：/api/v1/ 路径为 JSON API；其余路径 → 静态文件（web/ 目录）。
  * /api/v1/questions 系列需有效 Bearer token：
  *   GET 列表/详情：任意登录角色；POST 新增：任意登录角色（学生提交进入待审核）；
