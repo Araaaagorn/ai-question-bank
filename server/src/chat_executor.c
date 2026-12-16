@@ -11,6 +11,7 @@
 #include "ai_client.h"
 #include "db_pool.h"
 #include "teacher_api.h"
+#include "audit.h"
 
 enum TaskState { TASK_RESERVED, TASK_QUEUED, TASK_ACTIVE, TASK_FINALIZING, TASK_DONE };
 
@@ -194,6 +195,16 @@ static void *finalize_requests(void *argument) {
         if (!task->json) {
             task->status = 500;
             task->json = strdup("{\"error\":\"服务器内部错误\",\"code\":\"INTERNAL_ERROR\"}");
+        }
+        /* 统一审计：异步回执等价于同步 handle_chat 经 reply_json 的
+         * record_response 采集，按任务落库 ai/submit 与终态事件。 */
+        {
+            sqlite3 *audit_db = db_acquire();
+            if (audit_db) {
+                audit_chat(audit_db, task->request.user_id,
+                           task->request.method, (int)task->status, task->json);
+                db_release(audit_db);
+            }
         }
         pthread_mutex_lock(&executor->lock);
         task->state = TASK_DONE;

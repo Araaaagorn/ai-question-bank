@@ -1978,6 +1978,10 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
                                     size_t body_len, const AppConfig *cfg, sqlite3 *db, ChatProxyRequest *out) {
     memset(out, 0, sizeof(*out));
+    /* HTTP 守护进程异步路径绕过 dispatch_audited，需在此建立聊天审计上下文，
+     * 使 401/403 等拒绝经 reply_json 落库 ai/submit 事件。 */
+    RouteAudit chat_audit = {.db = db, .module = "ai", .method = method};
+    if (!current_audit) current_audit = &chat_audit;
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
     if (session_lookup(db, extract_bearer_token(authorization), &s_info) != 0)
@@ -1987,6 +1991,7 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
     const int submit = strcmp(url, "/api/v1/chat") == 0;
     if ((submit && strcmp(method, "POST") != 0) ||
         (!submit && strcmp(method, "GET") != 0 && strcmp(method, "DELETE") != 0)) {
+        if (current_audit == &chat_audit) current_audit = NULL;
         return chat_method_error(conn, submit ? "POST" : "GET, DELETE");
     }
     char path[96] = "/internal/v1/jobs";
@@ -2093,6 +2098,8 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
     snprintf(out->method, sizeof(out->method), "%s", method);
     snprintf(out->path, sizeof(out->path), "%s", path);
     teacher_api_clear(&execution);
+    /* 异步执行器经 proxy_response 直接回包，不经 reply_json；在此归还审计上下文。 */
+    if (current_audit == &chat_audit) current_audit = NULL;
     return MHD_YES;
 }
 
