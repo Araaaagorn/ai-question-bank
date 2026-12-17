@@ -14,6 +14,31 @@
 #include "http_server.h"
 #include "db_pool.h"
 #include "routes.h"
+#include "chat_executor.h"
+#include "cJSON.h"
+#include "teacher_api.h"
+#include <openssl/crypto.h>
+
+typedef struct {
+    const AppConfig *cfg;
+    ChatExecutor *executor;
+} ServerContext;
+
+static enum MHD_Result proxy_response(struct MHD_Connection *conn,
+                                      unsigned int status, const char *json) {
+    if (!json) {
+        status = 500;
+        json = "{\"error\":\"服务器内部错误\",\"code\":\"INTERNAL_ERROR\"}";
+    }
+    struct MHD_Response *response = MHD_create_response_from_buffer(
+        strlen(json), (void *)json, MHD_RESPMEM_MUST_COPY);
+    if (!response) return MHD_NO;
+    MHD_add_response_header(response, "Content-Type", "application/json; charset=utf-8");
+    MHD_add_response_header(response, "Cache-Control", "no-store");
+    enum MHD_Result result = MHD_queue_response(conn, status, response);
+    MHD_destroy_response(response);
+    return result;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static time_t g_started_at = 0;
@@ -37,6 +62,8 @@ typedef struct {
     size_t cap;
     int too_large;
     int responded;
+    int delivered;
+    ChatTask *task;
     sqlite3 *db; /* 每请求独占连接（T1-A）：分发前借用，完成回调统一归还 */
 } RequestCtx;
 
@@ -57,6 +84,7 @@ static RequestCtx *ctx_create(void) {
 static void ctx_free(void *cls) {
     RequestCtx *ctx = (RequestCtx *)cls;
     if (ctx == NULL) return;
+    chat_task_release(ctx->task);
     free(ctx->body);
     free(ctx);
 }
@@ -99,6 +127,7 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
                                        const char *version, const char *upload_data,
                                        size_t *upload_data_size, void **con_cls) {
     (void)version;
+    ServerContext *server = cls;
 
     /* 首次调用：分配上下文 */
     if (*con_cls == NULL) {
@@ -129,6 +158,14 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
         return MHD_YES;
     }
 
+    if (ctx->task) {
+        unsigned int status;
+        const char *json;
+        if (ctx->delivered || !chat_task_response(ctx->task, &status, &json))
+            return MHD_YES;
+        ctx->delivered = 1;
+        return proxy_response(conn, status, json);
+    }
     if (ctx->responded) return MHD_YES;
     ctx->responded = 1;
     if (ctx->too_large) {
@@ -155,10 +192,48 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
         MHD_destroy_response(resp);
         return ret;
     }
+    if (!strcmp(url, "/api/v1/chat") || !strncmp(url, "/api/v1/chat/", 13)) {
+        ChatProxyRequest request;
+        enum MHD_Result result = route_chat_prepare(conn, url, method, ctx->body,
+            ctx->len, server->cfg, ctx->db, &request);
+        if (!request.ready) {
+            db_release(ctx->db);
+            ctx->db = NULL;
+            return result;
+        }
+        ctx->task = chat_task_reserve(server->executor);
+        if (!ctx->task) {
+            if (request.charge_id && teacher_api_refund(ctx->db, request.charge_id))
+                fprintf(stderr, "[chat-executor] refund_failed\n");
+            if (request.payload) OPENSSL_cleanse(request.payload, strlen(request.payload));
+            cJSON_free(request.payload);
+            db_release(ctx->db);
+            ctx->db = NULL;
+            return proxy_response(conn, 503,
+                "{\"error\":\"AI 请求队列已满或正在停止\",\"code\":\"AI_BUSY\"}");
+        }
+        /* No SQLite lease is retained while queued, performing network I/O,
+         * suspended or waiting for the client to consume the response. */
+        db_release(ctx->db);
+        ctx->db = NULL;
+        if (!strcmp(server->cfg->mhd_mode, "thread_per_connection")) {
+            /* MHD suspension is unsupported in this debug mode. Its dedicated
+             * connection thread may wait; network I/O still uses multi. */
+            unsigned int status;
+            const char *json;
+            chat_task_submit(ctx->task, &request, NULL);
+            chat_task_wait(ctx->task, &status, &json);
+            ctx->delivered = 1;
+            return proxy_response(conn, status, json);
+        }
+        MHD_suspend_connection(conn);
+        chat_task_submit(ctx->task, &request, conn);
+        return MHD_YES;
+    }
     /* 请求体接收完毕，分发一次；包括断开连接在内的所有清理由完成回调处理。 */
     enum MHD_Result ret = route_dispatch(conn, url, method,
                                          ctx->body, ctx->len,
-                                         (const AppConfig *)cls, ctx->db);
+                                         server->cfg, ctx->db);
     return ret;
 }
 
@@ -174,12 +249,17 @@ int http_server_start(const AppConfig *cfg) {
     /* cfg and startup state are immutable until all workers have stopped. */
     g_stop = 0;
     signal(SIGPIPE, SIG_IGN);
-    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    ServerContext server = { cfg, chat_executor_start(cfg) };
+    if (!server.executor) return -1;
+    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_ALLOW_SUSPEND_RESUME;
     unsigned int threads = 0;
     if (strcmp(cfg->mhd_mode, "thread_per_connection") == 0)
         flags |= MHD_USE_THREAD_PER_CONNECTION;
-    else
+    else {
         threads = (unsigned int)cfg->mhd_threads;
+        if (MHD_is_feature_supported(MHD_FEATURE_EPOLL) == MHD_YES)
+            flags |= MHD_USE_EPOLL;
+    }
 
     struct MHD_OptionItem options[] = {
         { MHD_OPTION_CONNECTION_LIMIT, cfg->mhd_connection_limit, NULL },
@@ -195,11 +275,13 @@ int http_server_start(const AppConfig *cfg) {
     struct MHD_Daemon *daemon = MHD_start_daemon(
         flags,
         (uint16_t)cfg->port, NULL, NULL,
-        &request_handler, (void *)cfg,
+        &request_handler, &server,
         MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
         MHD_OPTION_ARRAY, options,
         MHD_OPTION_END);
     if (daemon == NULL) {
+        chat_executor_stop(server.executor);
+        chat_executor_free(server.executor);
         fprintf(stderr, "✘ HTTP 服务启动失败（端口 %d 可能被占用）\n", cfg->port);
         return -1;
     }
@@ -210,7 +292,9 @@ int http_server_start(const AppConfig *cfg) {
     fprintf(stderr, "✔ HTTP 服务运行中: http://0.0.0.0:%d （Ctrl+C 停止）\n", cfg->port);
     while (!g_stop) sleep(1);
 
+    chat_executor_stop(server.executor);
     MHD_stop_daemon(daemon);
+    chat_executor_free(server.executor);
     fprintf(stderr, "✔ 服务已停止\n");
     return 0;
 }

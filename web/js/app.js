@@ -25,6 +25,8 @@ function route() {
   /* 投稿页与审核页同理 */
   $('page-question-submit').classList.add('hidden');
   $('page-review').classList.add('hidden');
+  /* 切换页面时清空账号表单、审计结果和弹窗。 */
+  if (typeof AccountsPage !== 'undefined') AccountsPage.hide();
   if (hash === '#register') {
     RegisterPage.show();
     return;
@@ -55,6 +57,9 @@ function route() {
   $('questionSubmitNavBtn').href = user?.role === 'student' ? '#question-submit' : '#question-form/new';
   $('mySubmissionsNavBtn').classList.toggle('hidden', user?.role !== 'student');
   $('reviewNavBtn').classList.toggle('hidden', !(user && (user.role === 'teacher' || user.role === 'admin')));
+  const admin = user && user.role === 'admin';
+  $('adminUsersNavBtn').classList.toggle('hidden', !admin);
+  $('auditLogsNavBtn').classList.toggle('hidden', !admin);
 
   const submissionRoute = /^#(question-submit|submissions|review)(?:\/([1-9]\d*))?$/.exec(hash);
   if (submissionRoute) {
@@ -70,7 +75,9 @@ function route() {
     return;
   }
 
-  if (hash === '#questions') {
+  if (hash === '#profile' || hash === '#admin-users' || hash === '#audit-logs') {
+    AccountsPage.show(hash);
+  } else if (hash === '#questions') {
     QuestionsPage.show();
   } else if (hash.startsWith('#chat/')) {
     const id = hash.split('/')[1];
@@ -106,6 +113,11 @@ window.app = {
     API.logout().catch((err) => {
       console.warn('[APP] 登出请求失败：', err);
     });
+    window.app.endSession();
+  },
+
+  /* 改密或会话失效时无需再提交登出请求。 */
+  endSession() {
     API.clearAuth();
     /* 切换用户必须清空会话映射，避免复用上一个用户的 conversation_id */
     ChatPage.resetConversations();

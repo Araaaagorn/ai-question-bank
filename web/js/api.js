@@ -312,8 +312,8 @@ const API = (() => {
       if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
         throw new Error('密码至少 8 位，且必须包含字母和数字');
       }
-      if (['student', 'teacher', 'admin'].indexOf(role) === -1) {
-        throw new Error('角色值无效，仅支持 student/teacher/admin');
+      if (role !== 'student') {
+        throw new Error('仅支持自助注册学生账号');
       }
       if (MOCK_USERS.filter((u) => u.username === username).length > 0) {
         const err = new Error('用户名已存在');
@@ -867,6 +867,14 @@ const API = (() => {
     });
   }
 
+  function adminList(path, filters) {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value != null && value !== '') query.set(key, value);
+    }
+    return request('GET', path + '?' + query);
+  }
+
   /* ── 对外接口（签名与在线模式完全一致） ── */
   return {
     getToken,
@@ -919,6 +927,44 @@ const API = (() => {
     /** 获取当前用户 GET /auth/me */
     me() {
       return withFallback(() => request('GET', '/auth/me'), mockMe);
+    },
+
+    /* docs/accounts.md：账号变更和审计均只接受服务端真实结果。 */
+    profile() {
+      return request('GET', '/me/profile');
+    },
+
+    updateProfile(name) {
+      return request('PUT', '/me/profile', { name });
+    },
+
+    changePassword(payload) {
+      return request('PUT', '/me/password', payload);
+    },
+
+    adminUsers(filters) {
+      return adminList('/admin/users', filters);
+    },
+
+    createUser(payload) {
+      return request('POST', '/admin/users', payload);
+    },
+
+    adminUser(id) {
+      return request('GET', '/admin/users/' + encodeURIComponent(id));
+    },
+
+    updateUser(id, change) {
+      return request('PATCH', '/admin/users/' + encodeURIComponent(id), change);
+    },
+
+    resetUserPassword(id, password) {
+      return request('PUT', '/admin/users/' + encodeURIComponent(id) + '/password',
+        { new_password: password });
+    },
+
+    auditLogs(filters) {
+      return adminList('/admin/audit-logs', filters);
     },
 
     /** 获取题目列表 GET /questions */

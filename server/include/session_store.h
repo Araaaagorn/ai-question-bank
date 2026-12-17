@@ -23,7 +23,7 @@ int session_store_insert(sqlite3 *db, const char *token, int user_id,
                          const char *role, const char *name,
                          long long created_at, long long expires_at);
 
-/* 读取一条未过期会话并把身份拷进调用方缓冲区。
+/* 读取账号仍有效且角色未变的会话并把身份拷进调用方缓冲区。过期时惰性失效。
  * 返回 1 命中 / 0 未命中或已过期 / -1 错误。 */
 int session_store_read(sqlite3 *db, const char *token, long long now,
                        int *user_id, char *role, size_t role_cap,
@@ -35,6 +35,10 @@ int session_store_deactivate_expired(sqlite3 *db, const char *token, long long n
 
 /* 删除指定 token（登出）。返回受影响行数，错误返回 -1。 */
 int session_store_delete(sqlite3 *db, const char *token);
+
+/* 同一写事务内批量撤权或同步显示名。返回受影响行数，错误返回 -1。 */
+int session_store_revoke_user(sqlite3 *db, int user_id);
+int session_store_rename_user(sqlite3 *db, int user_id, const char *name);
 
 /* 清理已过期或已失效的记录，返回删除行数，错误返回 -1。 */
 int session_store_purge(sqlite3 *db, long long now);

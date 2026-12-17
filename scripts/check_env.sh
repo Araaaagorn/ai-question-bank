@@ -56,6 +56,12 @@ check_lib() { # 参数: 显示名 pkg-config名 头文件路径
 check_lib "libmicrohttpd" "libmicrohttpd" "microhttpd.h"
 check_lib "libcurl" "libcurl" "curl/curl.h"
 check_lib "sqlite3" "sqlite3" "sqlite3.h"
+check_lib "libcrypto" "libcrypto" "openssl/crypto.h"
+if [ "$(gcc -print-file-name=libargon2.so.1)" != "libargon2.so.1" ]; then
+  ok "Argon2id" "libargon2.so.1"
+else
+  miss "Argon2id" "Ubuntu: sudo apt install libargon2-dev"
+fi
 
 echo ""
 if [ "${#missing[@]}" -eq 0 ]; then

@@ -1,0 +1,85 @@
+"""账号回归与压测共用的临时 C 实例。仅连接本机随机端口，忽略部署配置。"""
+import http.client
+import json
+import secrets
+import socket
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+SERVER = Path(__file__).resolve().parents[2] / "ai-question-bank-server"
+
+
+def password():
+    return "Aa2" + secrets.token_hex(10)
+
+
+DEMO = {role: password() for role in ("admin", "teacher", "student")}
+
+
+class Client:
+    def __init__(self, port):
+        self.port = port
+
+    def api(self, method, path, token=None, body=None, expect=200):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, "/api/v1" + path, data, headers)
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+        finally:
+            conn.close()
+        allowed = (expect,) if isinstance(expect, int) else expect
+        if response.status not in allowed:
+            raise AssertionError(f"{method} {path}: HTTP {response.status}, expected {allowed}")
+        if response.status >= 400:
+            assert payload.get("error") and "token" not in payload
+        else:
+            assert "error" not in payload
+        return payload
+
+    def login(self, username, credential=None, expect=200):
+        body = {"username": username, "password": credential or DEMO[username]}
+        result = self.api("POST", "/auth/login", body=body, expect=expect)
+        return None if "error" in result else result["token"]
+
+
+@contextmanager
+def instance(db):
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    client = Client(port)
+    tag = "accounts-" + secrets.token_hex(6)
+    env = {"DATABASE_PATH": str(db), "PORT": str(port), "INSTANCE_ID": tag,
+           "AQB_SKIP_ENV_FILE": "1", "AI_ROUTING_MODE": "platform",
+           **{f"DEMO_{role.upper()}_PW": pw for role, pw in DEMO.items()}}
+    proc = subprocess.Popen([SERVER], cwd=db.parent, env=env, stdout=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                health = client.api("GET", "/health")
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+                continue
+            if health["instance"] != tag:
+                raise RuntimeError("端口冲突")
+            yield client
+            return
+        raise RuntimeError(f"C 实例未就绪，退出码 {proc.poll()}")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise

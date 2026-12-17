@@ -24,15 +24,15 @@ case "$PKG_MGR" in
   apt)
     apt-get update
     apt-get install -y git make gcc pkg-config \
-      libmicrohttpd-dev libcurl4-openssl-dev libsqlite3-dev
+      libmicrohttpd-dev libcurl4-openssl-dev libsqlite3-dev libargon2-dev libssl-dev
     ;;
   dnf)
     dnf install -y git make gcc pkgconf-pkg-config \
-      libmicrohttpd-devel libcurl-devel sqlite-devel
+      libmicrohttpd-devel libcurl-devel sqlite-devel libargon2-devel openssl-devel
     ;;
   yum)
     yum install -y git make gcc pkgconfig \
-      libmicrohttpd-devel libcurl-devel sqlite-devel
+      libmicrohttpd-devel libcurl-devel sqlite-devel libargon2-devel openssl-devel
     ;;
 esac
 

@@ -30,6 +30,9 @@
 | `src/main.c` | 入口 | 加载配置 → 初始化数据库 → 启动 HTTP 服务 |
 | `src/config.c` + `include/config.h` | 配置 | 环境变量读取（PORT/数据库/AI），默认值见 config.h |
 | `src/db.c` + `include/db.h` | 数据库 | SQLite 初始化、建表（users/questions 骨架） |
+| `src/account_routes.c` + `src/accounts.c` + `src/password.c` | [账号与资料](accounts.md) | 角色与状态、账号管理、Argon2id 与存量密码升级 |
+| `src/auth.c` + `src/session_store.c` | [认证](auth.md) | 共享 SQLite 会话、跨实例撤权 |
+| `src/audit.c` | [管理员审计](audit.md) | 事件采集、历史迁移、去重与筛选分页 |
 | `src/http_server.c` + `include/http_server.h` | HTTP 服务 | libmicrohttpd 守护进程，信号优雅退出 |
 | `src/routes.c` + `include/routes.h` | 路由 | /api/v1/* JSON API + 静态文件服务（防路径穿越） |
 | `src/ai_access.c` + `include/ai_access.h` | AI授权 | 复用共享SQLite连接查询权限，默认拒绝；增量建表不授权旧用户 |

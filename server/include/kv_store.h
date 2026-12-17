@@ -40,6 +40,7 @@
  * @note 重复调用幂等。
  */
 int kv_init(sqlite3 *db);
+int kv_ensure_namespace(sqlite3 *db, const char *ns);
 
 /* ── 读写接口 ── */
 

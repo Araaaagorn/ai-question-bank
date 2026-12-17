@@ -292,6 +292,15 @@ static int test_session_race(void) {
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                         NULL) != SQLITE_OK) return 1;
     if (session_init(db, SESSION_TTL_SECONDS_DEFAULT) != 0) { sqlite3_close(db); return 1; }
+    if (kv_init(db)) { sqlite3_close(db); return 1; }
+    for (int i = 0; i < SESS_THREADS; i++) {
+        char id[16];
+        snprintf(id, sizeof(id), "%d", 1000 + i);
+        if (kv_set(db, "users", id, "id", id) || kv_set(db, "users", id, "role", "student")) {
+            sqlite3_close(db);
+            return 1;
+        }
+    }
     g_db = db;
 
     pthread_barrier_init(&g_bar, NULL, SESS_THREADS);

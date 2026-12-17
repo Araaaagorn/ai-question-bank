@@ -21,7 +21,7 @@
 typedef struct {
     int  user_id;
     char role[16];
-    char name[64];
+    char name[201]; /* 最长 50 个 UTF-8 码点 */
 } SessionInfo;
 
 /* 启动期初始化会话存储（建表 + 索引），并设定会话有效期。

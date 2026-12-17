@@ -64,6 +64,9 @@ int main(void) {
     sql(db,"UPDATE teacher_ai_credentials SET model='deepseek-chat' WHERE teacher_id=2;");
     assert(!strcmp(teacher_api_resolve(&cfg,db,3,"student",10,0,&execution,&access),"AI_CREDENTIALS_UNAVAILABLE")); cJSON_Delete(access);
     assert(teacher_api_save(&cfg,db,2,key,"deepseek-flash",1)==NULL);
+    assert(!kv_set(db,"users","teacher-a","status","disabled"));
+    assert(teacher_api_resolve(&cfg,db,3,"student",10,1,&execution,&access)!=NULL); cJSON_Delete(access);
+    assert(!kv_set(db,"users","teacher-a","status","active"));
     user(db,"duplicate","2","teacher");
     assert(teacher_api_resolve(&cfg,db,3,"student",10,0,&execution,&access)!=NULL); cJSON_Delete(access);
     sql(db,"DELETE FROM users WHERE key_name='duplicate'; UPDATE teacher_ai_credentials SET owner_key='other-account';");

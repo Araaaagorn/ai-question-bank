@@ -98,14 +98,17 @@ mkdir -p "$AQB_TEST_BIN_DIR"
 # 格式：test_name|编译命令
 # 每次新增 C 测试源文件时，在此添加一行即可。
 COMPILE_RULES=(
+    "account_password_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/accounts/case_unit_password.c src/password.c src/accounts.c src/db.c src/ids.c src/kv_store.c src/auth.c src/session_store.c src/audit.c src/ai_access.c src/teacher_api.c third_party/cJSON.c -Wl,--wrap=RAND_bytes -lmicrohttpd -lsqlite3 -lcrypto -l:libargon2.so.1 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/account_password_unit"
+    "audit_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/audit/case_unit.c src/audit.c src/teacher_api.c src/ai_access.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lmicrohttpd -lcrypto -lm -o ${AQB_TEST_BIN_DIR}/audit_unit"
+    "chat_json_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/chat_async/case_unit_json.c third_party/cJSON.c -o ${AQB_TEST_BIN_DIR}/chat_json_unit"
     "teacher_api_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/teacher_api/case_unit.c src/teacher_api.c src/kv_store.c third_party/cJSON.c -Wl,--wrap=time -lsqlite3 -lcrypto -lpthread -lm -o ${AQB_TEST_BIN_DIR}/teacher_api_unit"
     "session_entropy_unit|gcc -std=c11 -Iinclude -O0 -Wall -Wextra tests/ai_access/case_unit_session.c src/auth.c src/session_store.c -Wl,--wrap=RAND_bytes -lsqlite3 -lpthread -lcrypto -o ${AQB_TEST_BIN_DIR}/session_entropy_unit"
     "ai_access_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/ai_access/case_unit.c src/ai_access.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lm -o ${AQB_TEST_BIN_DIR}/ai_access_unit"
-    "chat_proxy|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/chat/case_unit_proxy.c src/ai_client.c src/config.c third_party/cJSON.c -lcurl -lm -o ${AQB_TEST_BIN_DIR}/chat_proxy"
+    "chat_proxy|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/chat/case_unit_proxy.c src/ai_client.c src/ai_transfer.c src/config.c third_party/cJSON.c -lcurl -lcrypto -lm -pthread -o ${AQB_TEST_BIN_DIR}/chat_proxy"
     "kv_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/kv/case_unit.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lm -o ${AQB_TEST_BIN_DIR}/kv_unit"
     "exams_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/exams/case_unit.c src/exams.c src/ids.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/exams_unit"
     "export_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/export/case_unit.c src/export.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lm -o ${AQB_TEST_BIN_DIR}/export_unit"
-    "concurrency_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/concurrency/case_unit.c src/db.c src/ids.c src/exams.c src/teacher_api.c src/kv_store.c src/auth.c src/session_store.c third_party/cJSON.c -lsqlite3 -lcrypto -lpthread -lm -o ${AQB_TEST_BIN_DIR}/concurrency_unit"
+    "concurrency_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/concurrency/case_unit.c src/db.c src/password.c src/ids.c src/exams.c src/teacher_api.c src/kv_store.c src/auth.c src/session_store.c third_party/cJSON.c -lsqlite3 -lcrypto -l:libargon2.so.1 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/concurrency_unit"
 )
 
 for rule in "${COMPILE_RULES[@]}"; do

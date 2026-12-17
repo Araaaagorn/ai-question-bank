@@ -9,44 +9,11 @@
 
 #include <sqlite3.h>
 
-/* OpenSSL SHA-256（通过 -lcrypto 链接；libcurl-dev 已间接依赖 libssl-dev） */
-#include <openssl/sha.h>
-
+#include "password.h"
 #include "cJSON.h"
 #include "db.h"
 #include "kv_store.h"
 #include "ids.h"
-
-/* ── SHA-256 工具 ── */
-
-/* 计算 SHA-256(salt || password) 的十六进制字符串。
- * 返回值由 malloc 分配，调用者 free()。 */
-static char *hash_password(const char *password, const char *salt) {
-    if (password == NULL) password = "";
-    if (salt == NULL) salt = "";
-
-    size_t plen = strlen(password);
-    size_t slen = strlen(salt);
-    size_t total = plen + slen;
-    char *input = malloc(total + 1);
-    if (input == NULL) return NULL;
-
-    memcpy(input, salt, slen);
-    memcpy(input + slen, password, plen);
-    input[total] = '\0';
-
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256((unsigned char *)input, total, digest);
-    free(input);
-
-    char *hex = malloc(SHA256_DIGEST_LENGTH * 2 + 1);
-    if (hex == NULL) return NULL;
-    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-        sprintf(hex + i * 2, "%02x", digest[i]);
-    }
-    hex[SHA256_DIGEST_LENGTH * 2] = '\0';
-    return hex;
-}
 
 /* ── 确保目录存在 ── */
 
@@ -80,9 +47,6 @@ static int seed_demo_accounts(sqlite3 *db) {
     if (teacher_pw == NULL) teacher_pw = "teacher123";
     if (student_pw == NULL) student_pw = "student123";
 
-    /* 固定 salt 用于 demo（对抗彩虹表，salt 不要求保密） */
-    const char *salt = "ai-question-bank-demo-salt-2026";
-
     struct {
         const char *username;
         const char *name;
@@ -95,27 +59,20 @@ static int seed_demo_accounts(sqlite3 *db) {
     };
     int count = sizeof(demos) / sizeof(demos[0]);
 
-    int next_id = 1;
+    if (kv_ensure_namespace(db, "users") != 0 ||
+        sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS users_id ON users(value) WHERE value_name='id';"
+                         "CREATE INDEX IF NOT EXISTS users_by_number ON users(CAST(value AS INTEGER)) "
+                         "WHERE value_name='id';", NULL, NULL, NULL) != SQLITE_OK) return -1;
+
+    /* 首次启动按顺序分配 1..3。多实例并行初始化时仍在写事务内判重。
+     * 已有账号保留其全部字段，特别是密码、角色与禁用状态。 */
     for (int i = 0; i < count; i++) {
-        char id_str[16];
-        snprintf(id_str, sizeof(id_str), "%d", next_id++);
-
-        char *hash = hash_password(demos[i].pw, salt);
-        if (hash == NULL) {
-            fprintf(stderr, "✘ 密码哈希分配失败\n");
+        char *existing = kv_get(db, "users", demos[i].username, "id");
+        if (existing) { free(existing); continue; }
+        char hash[PASSWORD_HASH_CAP];
+        if (password_encode(demos[i].pw, hash) != 0 ||
+            db_create_named_user(db, demos[i].username, hash, demos[i].role, demos[i].name) < 0)
             return -1;
-        }
-
-        /* 通过 kv_store 存储 */
-        if (kv_set(db, "users", demos[i].username, "id", id_str) != 0 ||
-            kv_set(db, "users", demos[i].username, "name", demos[i].name) != 0 ||
-            kv_set(db, "users", demos[i].username, "role", demos[i].role) != 0 ||
-            kv_set(db, "users", demos[i].username, "password_hash", hash) != 0) {
-            fprintf(stderr, "✘ 写入 demo 账号 '%s' 失败\n", demos[i].username);
-            free(hash);
-            return -1;
-        }
-        free(hash);
     }
 
     return 0;
@@ -307,34 +264,60 @@ char *db_query_password_hash(sqlite3 *db, const char *username) {
     return kv_get(db, "users", username, "password_hash");
 }
 
+/* 独占写事务内判重、取号、写入全部字段。不能用先查询后 REPLACE，
+ * 否则两个实例同时注册可能覆盖对方的密码或已经签发的用户 ID。 */
+static int insert_user(sqlite3 *db, const char *username, const char *hash,
+                       const char *role, const char *name) {
+    if (kv_ensure_namespace(db, "users") != 0) return -1;
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM users WHERE key_name=?1 LIMIT 1",
+                           -1, &s, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(s, 1, username, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(s);
+    sqlite3_finalize(s);
+    if (rc == SQLITE_ROW) return 1;
+    if (rc != SQLITE_DONE) return -1;
+
+    int id = 0;
+    if (id_next(db, "users", &id) != 0 || id <= 0) return -1;
+    static const char sql[] =
+        "INSERT INTO users(key_name,value_name,value) VALUES"
+        "(?1,'id',?2),(?1,'username',?1),(?1,'name',?3),(?1,'role',?4),"
+        "(?1,'password_hash',?5),(?1,'status','active'),(?1,'created_at',?6)";
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(s, 1, username, -1, SQLITE_STATIC);
+    sqlite3_bind_int(s, 2, id);
+    sqlite3_bind_text(s, 3, name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(s, 4, role, -1, SQLITE_STATIC);
+    sqlite3_bind_text(s, 5, hash, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 6, time(NULL));
+    rc = sqlite3_step(s);
+    sqlite3_finalize(s);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int db_create_named_user(sqlite3 *db, const char *username, const char *hash,
+                         const char *role, const char *name) {
+    if (!db || !username || !*username || !hash || !name) return -1;
+    /* 正常请求独占连接。旧接口也支持多个调用者共用同一个 serialized 连接。 */
+    sqlite3_mutex *mutex = sqlite3_db_mutex(db);
+    sqlite3_mutex_enter(mutex);
+    int own = sqlite3_get_autocommit(db);
+    int rc = -1;
+    if (!own || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
+        rc = insert_user(db, username, hash, role ? role : "student", name);
+        if (own) {
+            if (!rc && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) rc = -1;
+            if (rc) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        }
+    }
+    sqlite3_mutex_leave(mutex);
+    return rc;
+}
+
 int db_create_user(sqlite3 *db, const char *username,
                    const char *password_hash, const char *role) {
-    if (db == NULL || username == NULL || password_hash == NULL) return -1;
-    if (role == NULL) role = "student";
-
-    /* kv_set 会自动创建 namespace 表，先检查用户名是否已存在 */
-    char *existing = kv_get(db, "users", username, "password_hash");
-    if (existing != NULL) {
-        free(existing);
-        return 1;  /* 用户名已存在 */
-    }
-
-    /* 原子分配用户 id（counters 表，避免并发建号撞 id） */
-    int next_id = 0;
-    if (id_next(db, "users", &next_id) != 0) return -1;
-
-    char id_str[16];
-    snprintf(id_str, sizeof(id_str), "%d", next_id);
-
-    if (kv_set(db, "users", username, "id", id_str) != 0 ||
-        kv_set(db, "users", username, "username", username) != 0 ||
-        kv_set(db, "users", username, "name", username) != 0 ||
-        kv_set(db, "users", username, "role", role) != 0 ||
-        kv_set(db, "users", username, "password_hash", password_hash) != 0) {
-        return -1;
-    }
-
-    return 0;
+    return db_create_named_user(db, username, password_hash, role, username);
 }
 
 int db_seed_users(sqlite3 *db) {
