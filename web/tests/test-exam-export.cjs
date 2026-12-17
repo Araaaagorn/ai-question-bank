@@ -53,7 +53,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   /* A5: 策略默认值与读写 */
   const policy = await globalThis.__API.exportPolicy(1);
   check('A5a 策略默认 allow_export/allow_answers', policy.export_policy.allow_export === true && policy.export_policy.allow_answers === true);
-  check('A5b capabilities 四格式且 ai_answer=false', Array.isArray(policy.capabilities.formats) && policy.capabilities.formats.length === 4 && policy.capabilities.ai_answer === false);
+  check('A5b capabilities 四格式且 ai_answer=true（E1 已接入）', Array.isArray(policy.capabilities.formats) && policy.capabilities.formats.length === 4 && policy.capabilities.ai_answer === true);
 
   const updated = await globalThis.__API.updateExportPolicy(1, { allow_export: false });
   check('A5c PUT 部分更新（仅 allow_export）', updated.export_policy.allow_export === false && updated.export_policy.allow_answers === true);
@@ -134,8 +134,8 @@ async function partB() {
     exams: () => Promise.resolve({ exams: [] }),
     examDetail: (id) => Promise.resolve({ id: Number(id), name: '期中卷', description: '', status: 'active', teacher_id: 2, questions: [] }),
     exportExam: (id, format, opts) => { exportCall = { id, format, opts }; return Promise.resolve({ blob: new Blob(['x']), filename: 'exam-' + id + '.md' }); },
-    exportPolicy: (id) => { policyCall = id; return Promise.resolve({ export_policy: { allow_export: true, allow_answers: true }, capabilities: { formats: ['pdf', 'markdown', 'latex', 'docx'], ai_answer: false } }); },
-    updateExportPolicy: (id, payload) => { putPolicy = { id, payload }; return Promise.resolve({ export_policy: payload, capabilities: { formats: [], ai_answer: false } }); }
+    exportPolicy: (id) => { policyCall = id; return Promise.resolve({ export_policy: { allow_export: true, allow_answers: true }, capabilities: { formats: ['pdf', 'markdown', 'latex', 'docx'], ai_answer: true } }); },
+    updateExportPolicy: (id, payload) => { putPolicy = { id, payload }; return Promise.resolve({ export_policy: payload, capabilities: { formats: [], ai_answer: true } }); }
   };
   globalThis.ChatPage = { show() {}, resetConversations() {} };
   globalThis.AuthPage = { show() {} };

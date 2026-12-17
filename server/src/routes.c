@@ -949,15 +949,12 @@ static enum MHD_Result handle_exam_export(struct MHD_Connection *conn,
                                 "EXPORT_INVALID_REQUEST",
                                 "options/answers/analysis/ai 只接受 0 或 1");
     }
-    if (requested_ai && !export_ai_available()) {
-        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
-                                "EXPORT_OPTION_UNSUPPORTED",
-                                "AI 解答尚未接入，暂不支持 ai=1");
-    }
 
+    /* allow_answers=false 的非归属方：答案/解析被静默忽略（契约 §3.3）；
+     * v1.1 起 AI 解答同策略（契约 §8.2）。 */
     options.include_answers = requested_answers && (privileged || allow_answers);
     options.include_analysis = requested_analysis && (privileged || allow_answers);
-    options.include_ai = requested_ai;
+    options.include_ai = requested_ai && (privileged || allow_answers);
 
     ExportBuffer buffer = { NULL, 0 };
     ExportError err = export_render(db, exam, format, &options, &buffer);
@@ -1255,13 +1252,6 @@ static enum MHD_Result handle_export_job_create(struct MHD_Connection *conn,
                                     "options/answers/analysis/ai 必须为布尔值");
         }
         values[i] = cJSON_IsTrue(flag) ? 1 : 0;
-    }
-
-    /* 过渡期（契约 §8.2）：E1 未接入前 ai=1 直接 400，与单卷行为一致。 */
-    if (values[3] && !export_ai_available()) {
-        cJSON_Delete(root);
-        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_OPTION_UNSUPPORTED",
-                                "AI 解答尚未接入，暂不支持 ai=1");
     }
 
     ExportOptions options = { values[0], values[1], values[2], values[3] };

@@ -174,7 +174,11 @@ typedef enum {
     VERDICT_ERROR      /* 存储错误 */
 } Verdict;
 
-static Verdict verdict_for(sqlite3 *db, int user_id, const char *role, int exam_id) {
+/* allow_answers_out 非 NULL 且判定为 OK 时输出有效值：归属方恒 1；
+ * 非归属方取当前策略（§3.3），供渲染层剥离 answers/analysis/ai（§8.2）。 */
+static Verdict verdict_for(sqlite3 *db, int user_id, const char *role, int exam_id,
+                           int *allow_answers_out) {
+    if (allow_answers_out != NULL) *allow_answers_out = 1;
     int owner = 0;
     char status[16];
     ExamsError err = exams_meta_get(db, exam_id, &owner, status, sizeof status);
@@ -195,6 +199,7 @@ static Verdict verdict_for(sqlite3 *db, int user_id, const char *role, int exam_
         if (export_policy_get(db, exam_id, &allow_export, &allow_answers) != EXPORT_OK) {
             return VERDICT_ERROR;
         }
+        if (allow_answers_out != NULL) *allow_answers_out = allow_answers;
         if (!allow_export) return VERDICT_FORBIDDEN;
     }
     return VERDICT_OK;
@@ -457,7 +462,7 @@ int export_job_create(sqlite3 *db, int user_id, const char *role,
     ok = ok && items != NULL;
 
     for (int i = 0; ok && i < count; i++) {
-        Verdict v = verdict_for(db, user_id, role, exam_ids[i]);
+        Verdict v = verdict_for(db, user_id, role, exam_ids[i], NULL);
         if (v == VERDICT_ERROR) {
             ok = 0;
             break;
@@ -614,6 +619,7 @@ int export_job_get(sqlite3 *db, int user_id, const char *role,
     cJSON *items = cJSON_GetObjectItem(job, "items");
     int n = cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
     int claimed[EXPORT_JOB_CLAIM_BATCH];
+    int claimed_allow_answers[EXPORT_JOB_CLAIM_BATCH];
     int claimed_n = 0;
     int changed = 0;
     for (int i = 0; i < n; i++) {
@@ -628,7 +634,8 @@ int export_job_get(sqlite3 *db, int user_id, const char *role,
         if (!claimable) continue;
 
         int exam_id = (int)json_ll(item, "exam_id");
-        Verdict v = verdict_for(db, user_id, role, exam_id);
+        int effective_allow_answers = 1;
+        Verdict v = verdict_for(db, user_id, role, exam_id, &effective_allow_answers);
         if (v == VERDICT_ERROR) {
             changed = -1;
             break;
@@ -641,7 +648,9 @@ int export_job_get(sqlite3 *db, int user_id, const char *role,
             changed = 1;
         } else {
             item_update(item, "running", now, NULL, 0, NULL);
-            claimed[claimed_n++] = exam_id;
+            claimed[claimed_n] = exam_id;
+            claimed_allow_answers[claimed_n] = effective_allow_answers;
+            claimed_n++;
             changed = 1;
         }
     }
@@ -657,10 +666,17 @@ int export_job_get(sqlite3 *db, int user_id, const char *role,
         return EXPORT_JOB_STORE_FAILED;
     }
 
-    /* 事务提交后逐卷渲染（不持数据库写锁）。 */
+    /* 事务提交后逐卷渲染（不持数据库写锁）。非归属方且 allow_answers=false 的卷，
+     * 答案/解析/AI 解答同策略静默剥离（契约 §3.3 / §8.2，与单卷导出一致）。 */
     for (int i = 0; i < claimed_n; i++) {
+        ExportOptions item_options = options;
+        if (!claimed_allow_answers[i]) {
+            item_options.include_answers = 0;
+            item_options.include_analysis = 0;
+            item_options.include_ai = 0;
+        }
         ExportJobError render_rc =
-            job_render_item(db, job_id, base_dir, format, &options, claimed[i]);
+            job_render_item(db, job_id, base_dir, format, &item_options, claimed[i]);
         if (render_rc != EXPORT_JOB_OK) return render_rc;
     }
 
@@ -775,7 +791,7 @@ int export_job_download(sqlite3 *db, int user_id, const char *role,
     }
 
     /* 下载时卷级复核（验收标准 2）：撤权后不能再下载旧文件。 */
-    Verdict v = verdict_for(db, user_id, role, exam_id);
+    Verdict v = verdict_for(db, user_id, role, exam_id, NULL);
     if (v == VERDICT_NOT_FOUND) {
         cJSON_Delete(job);
         return EXPORT_JOB_EXAM_NOT_FOUND;

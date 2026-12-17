@@ -118,7 +118,7 @@ static void test_format_metadata(void) {
     ASSERT(export_format_extension("bogus") == NULL, "非法格式扩展名");
     ASSERT(strcmp(export_error_code(EXPORT_OPTION_UNSUPPORTED),
                   "EXPORT_OPTION_UNSUPPORTED") == 0, "错误码");
-    ASSERT(export_ai_available() == 0, "AI 预留位当前不可用");
+    ASSERT(export_ai_available() == 1, "AI 数据源已就绪（存储契约）");
     PASS();
 }
 
@@ -289,15 +289,112 @@ static void test_docx_too_large(void) {
     PASS();
 }
 
-static void test_ai_reserved(sqlite3 *db) {
-    (void)db;
-    TEST("AI 解答仅预留");
-    cJSON *exam = sample_exam();
-    ExportOptions options = { 1, 1, 1, 1 };
+/* E1（契约 §8.1 三类样例 + 损坏容错 + 存储错误不 fail-open）。
+ * 试卷对象手工构造（含 question_id），qdata 直写授权副本。 */
+static cJSON *ai_sample_exam(void) {
+    cJSON *exam = cJSON_CreateObject();
+    cJSON_AddStringToObject(exam, "name", "AI 解答测试卷");
+    cJSON *questions = cJSON_AddArrayToObject(exam, "questions");
+
+    cJSON *q1 = cJSON_CreateObject();
+    cJSON_AddNumberToObject(q1, "question_id", 501);
+    cJSON_AddNumberToObject(q1, "position", 1);
+    cJSON_AddNumberToObject(q1, "score", 5);
+    cJSON_AddStringToObject(q1, "content", "授权题干");
+    cJSON_AddStringToObject(q1, "type", "short_answer");
+    cJSON_AddItemToObject(q1, "options", cJSON_CreateArray());
+    cJSON_AddStringToObject(q1, "answer", "参考答案");
+    cJSON_AddStringToObject(q1, "analysis", "解析");
+    cJSON_AddItemToArray(questions, q1);
+
+    cJSON *q2 = cJSON_CreateObject();
+    cJSON_AddNumberToObject(q2, "question_id", 502);
+    cJSON_AddNumberToObject(q2, "position", 2);
+    cJSON_AddNumberToObject(q2, "score", 10);
+    cJSON_AddStringToObject(q2, "content", "缺失题干");
+    cJSON_AddStringToObject(q2, "type", "short_answer");
+    cJSON_AddItemToObject(q2, "options", cJSON_CreateArray());
+    cJSON_AddStringToObject(q2, "answer", "");
+    cJSON_AddStringToObject(q2, "analysis", "");
+    cJSON_AddItemToArray(questions, q2);
+    return exam;
+}
+
+static void test_ai_answers(sqlite3 *db) {
+    TEST("AI 解答（E1）：授权/缺失/损坏/存储错误");
+    ASSERT(kv_init(db) == 0, "kv_init");
+    cJSON *exam = ai_sample_exam();
+
+    /* 1. 授权：合法副本 → 渲染进文件；缺失题 → 占位。 */
+    ASSERT(kv_set(db, "qdata", "501", "ai_answer",
+                  "{\"answer\":\"官方解答 501\",\"publisher\":\"teacher:2\",\"version\":3}") == 0,
+           "写入授权 AI 解答");
+    ExportOptions ai_on = { 1, 1, 1, 1 };
     ExportBuffer buffer = { NULL, 0 };
-    ASSERT(export_render(NULL, exam, "markdown", &options, &buffer) ==
-               EXPORT_OPTION_UNSUPPORTED, "ai=1 应拒绝");
+    ASSERT(export_render(db, exam, "markdown", &ai_on, &buffer) == EXPORT_OK,
+           "ai=1 渲染失败");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：官方解答 501"),
+           "授权副本应输出");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：（暂无已授权的 AI 解答）"),
+           "缺失题应输出占位");
+    export_buffer_free(&buffer);
+
+    /* 2. 损坏：非对象 JSON / 必填字段缺失或类型不符 / 尾随垃圾 → 按缺失占位，不报错。 */
+    const char *corrupt[] = {
+        "not json",
+        "[1,2]",
+        "{\"answer\":\"\"}",
+        "{\"publisher\":\"t\",\"version\":1}",
+        "{\"answer\":\"a\",\"version\":1}",
+        "{\"answer\":\"a\",\"publisher\":\"t\"}",
+        "{\"answer\":1,\"publisher\":\"t\",\"version\":1}",
+        "{\"answer\":\"a\",\"publisher\":true,\"version\":1}",
+        "{\"answer\":\"a\",\"publisher\":\"t\",\"version\":1.5}",
+        "{\"answer\":\"a\",\"publisher\":\"t\",\"version\":1} trailing",
+    };
+    for (size_t i = 0; i < sizeof corrupt / sizeof corrupt[0]; i++) {
+        ASSERT(kv_set(db, "qdata", "502", "ai_answer", corrupt[i]) == 0,
+               "写入损坏值 %zu", i);
+        buffer.data = NULL;
+        buffer.len = 0;
+        ASSERT(export_render(db, exam, "markdown", &ai_on, &buffer) == EXPORT_OK,
+               "损坏值 %zu 不应报错", i);
+        ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：（暂无已授权的 AI 解答）"),
+               "损坏值 %zu 按缺失占位", i);
+        ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：官方解答 501"),
+               "损坏值 %zu 不影响其他题", i);
+        export_buffer_free(&buffer);
+    }
+
+    /* 3. ai=0：不输出任何 AI 解答行（授权副本存在也不输出）。 */
+    ExportOptions ai_off = { 1, 1, 1, 0 };
+    buffer.data = NULL;
+    buffer.len = 0;
+    ASSERT(export_render(db, exam, "markdown", &ai_off, &buffer) == EXPORT_OK,
+           "ai=0 渲染失败");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "AI 解答："), "ai=0 不输出 AI 解答");
+    export_buffer_free(&buffer);
+
+    /* 4. 存储错误：未建 kv 表的库 → EXPORT_STORE_FAILED（不 fail-open）。 */
+    sqlite3 *raw_db = NULL;
+    ASSERT(sqlite3_open(":memory:", &raw_db) == SQLITE_OK, "打开裸库");
+    buffer.data = NULL;
+    buffer.len = 0;
+    ASSERT(export_render(raw_db, exam, "markdown", &ai_on, &buffer) ==
+               EXPORT_STORE_FAILED, "存储错误应 500（不 fail-open）");
     ASSERT(buffer.data == NULL && buffer.len == 0, "失败不返回半份数据");
+    sqlite3_close(raw_db);
+
+    /* 5. db=NULL：AI 解答按缺失占位（不报错）。 */
+    buffer.data = NULL;
+    buffer.len = 0;
+    ASSERT(export_render(NULL, exam, "markdown", &ai_on, &buffer) == EXPORT_OK,
+           "db=NULL 渲染失败");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：（暂无已授权的 AI 解答）"),
+           "db=NULL 按缺失占位");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "官方解答 501"), "NULL 库不读授权副本");
+    export_buffer_free(&buffer);
+
     cJSON_Delete(exam);
     PASS();
 }
@@ -358,7 +455,7 @@ int main(void) {
     test_docx(db);
     test_docx_line_breaks_and_score();
     test_docx_too_large();
-    test_ai_reserved(db);
+    test_ai_answers(db);
     test_policy(db);
 
     sqlite3_close(db);

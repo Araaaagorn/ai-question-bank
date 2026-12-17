@@ -425,8 +425,9 @@ static void test_running_timeout(sqlite3 *db) {
     PASS();
 }
 
+/* E1 合入后 ai=1 不再 400/failed：无授权副本时正常渲染并输出占位。 */
 static void test_ai_transition(sqlite3 *db) {
-    TEST("ai 过渡期：E1 未接入时渲染失败并按 EXPORT_OPTION_UNSUPPORTED 记录");
+    TEST("ai=1：无授权副本时正常渲染并输出占位（不再 EXPORT_OPTION_UNSUPPORTED）");
     int ids[1] = { 1 };
     ExportOptions options = { 1, 1, 1, 1 };
     cJSON *view = NULL;
@@ -437,12 +438,81 @@ static void test_ai_transition(sqlite3 *db) {
     view = NULL;
     ASSERT(export_job_get(db, 2, "teacher", job_id, g_base_dir, &view) == EXPORT_JOB_OK,
            "查询失败");
-    ASSERT(strcmp(view_str(view_item(view, 0), "status"), "failed") == 0, "应 failed");
-    ASSERT(strcmp(view_str(view_item(view, 0), "code"), "EXPORT_OPTION_UNSUPPORTED") == 0,
-           "code=EXPORT_OPTION_UNSUPPORTED");
-    ASSERT(!file_exists(job_id, "exam-1.md"), "不应落盘");
+    ASSERT(strcmp(view_str(view_item(view, 0), "status"), "succeeded") == 0,
+           "应 succeeded");
+    ASSERT(file_exists(job_id, "exam-1.md"), "应落盘");
     cJSON_Delete(view);
+    view = NULL;
+    ExportBuffer buffer = { NULL, 0 };
+    char format[24];
+    ASSERT(export_job_download(db, 2, "teacher", job_id, 1, g_base_dir, &buffer, format,
+                               sizeof format) == EXPORT_JOB_OK, "下载失败");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "（暂无已授权的 AI 解答）"),
+           "缺失输出占位");
+    export_buffer_free(&buffer);
     free(job_id);
+    PASS();
+}
+
+/* E1（§8.2「AI 同策略」）：授权副本对归属方渲染；非归属方 allow_answers=false 时
+ * AI 解答与答案/解析同被静默剥离（E2 渲染按卷门控）。 */
+static void test_ai_policy_gating(sqlite3 *db) {
+    TEST("AI 解答与答案/解析同受 allow_answers 约束（E2 渲染门控）");
+    ASSERT(kv_set(db, "qdata", "101", "ai_answer",
+                  "{\"answer\":\"官方 AI 解答 101\",\"publisher\":\"teacher:2\",\"version\":1}") == 0,
+           "写入授权 AI 解答");
+    int ids[1] = { 1 };
+    ExportOptions options = { 1, 1, 1, 1 };
+    cJSON *view = NULL;
+    ASSERT(export_policy_set(db, 1, 1, 0) == EXPORT_OK, "关闭 allow_answers");
+
+    /* 归属方（teacher 2）：不受约束，AI 解答进文件。 */
+    ASSERT(export_job_create(db, 2, "teacher", ids, 1, "markdown", &options,
+                             g_base_dir, &view) == EXPORT_JOB_OK, "归属方创建失败");
+    char *owner_job = job_id_of(view);
+    cJSON_Delete(view);
+    view = NULL;
+    ASSERT(export_job_get(db, 2, "teacher", owner_job, g_base_dir, &view) == EXPORT_JOB_OK,
+           "归属方渲染失败");
+    ASSERT(strcmp(view_str(view_item(view, 0), "status"), "succeeded") == 0,
+           "归属方应 succeeded");
+    cJSON_Delete(view);
+    view = NULL;
+    ExportBuffer buffer = { NULL, 0 };
+    char format[24];
+    ASSERT(export_job_download(db, 2, "teacher", owner_job, 1, g_base_dir, &buffer,
+                               format, sizeof format) == EXPORT_JOB_OK, "归属方下载失败");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "AI 解答：官方 AI 解答 101"),
+           "归属方输出授权 AI 解答");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "答案："), "归属方输出答案");
+    export_buffer_free(&buffer);
+
+    /* 非归属方（student 8）：题干不受影响，答案/解析/AI 解答被静默剥离。 */
+    ASSERT(export_job_create(db, 8, "student", ids, 1, "markdown", &options,
+                             g_base_dir, &view) == EXPORT_JOB_OK, "非归属方创建失败");
+    char *student_job = job_id_of(view);
+    cJSON_Delete(view);
+    view = NULL;
+    ASSERT(export_job_get(db, 8, "student", student_job, g_base_dir, &view) == EXPORT_JOB_OK,
+           "非归属方渲染失败");
+    ASSERT(strcmp(view_str(view_item(view, 0), "status"), "succeeded") == 0,
+           "非归属方应 succeeded");
+    cJSON_Delete(view);
+    view = NULL;
+    buffer.data = NULL;
+    buffer.len = 0;
+    ASSERT(export_job_download(db, 8, "student", student_job, 1, g_base_dir, &buffer,
+                               format, sizeof format) == EXPORT_JOB_OK, "非归属方下载失败");
+    ASSERT(bytes_contain(buffer.data, buffer.len, "E2 测试题干"), "题干仍输出");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "答案："), "答案应被剥离");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "解析："), "解析应被剥离");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "AI 解答："), "AI 解答应被剥离");
+    ASSERT(!bytes_contain(buffer.data, buffer.len, "官方 AI 解答 101"), "授权副本不泄露");
+    export_buffer_free(&buffer);
+
+    ASSERT(export_policy_set(db, 1, 1, 1) == EXPORT_OK, "恢复策略");
+    free(owner_job);
+    free(student_job);
     PASS();
 }
 
@@ -480,6 +550,7 @@ int main(void) {
     test_expiry_cleanup(db);
     test_running_timeout(db);
     test_ai_transition(db);
+    test_ai_policy_gating(db);
 
     sqlite3_close(db);
     printf("\n通过: %d  失败: %d\n", total_pass, total_fail);

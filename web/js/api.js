@@ -645,7 +645,7 @@ const API = (() => {
       const exam = visibleExam(id);
       return {
         export_policy: exportPolicyOf(exam),
-        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: false }
+        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: true }
       };
     });
   }
@@ -677,7 +677,7 @@ const API = (() => {
       MOCK_EXPORT_POLICIES[exam.id] = next;
       return {
         export_policy: next,
-        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: false }
+        capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: true }
       };
     });
   }

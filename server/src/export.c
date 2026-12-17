@@ -5,9 +5,10 @@
  *
  * 设计约束：
  *   - 不引入第三方库：PDF 手工拼装 1.4 对象表，DOCX 手工拼装无压缩 ZIP；
- *   - 只读试卷对象（exams_get 的结果），不重复查询 qdata；
+ *   - 渲染主体只读试卷对象（exams_get 的结果），不重复查询 qdata 题目字段；
  *   - 渲染层不接触 HTTP、不向日志打印用户内容；
- *   - AI 解答本期无数据源，接线点集中在 export_ai_answer()。
+ *   - AI 解答（E1，契约 §8.1）读取 qdata 授权公开副本，接线集中在
+ *     export_ai_answer()；缺失/损坏输出占位，不触发推理。
  */
 
 #include <stdarg.h>
@@ -408,40 +409,74 @@ void export_buffer_free(ExportBuffer *buffer) {
     buffer->len = 0;
 }
 
-/* ── AI 解答预留位 ──
+/* ── AI 解答（E1：qdata 授权公开副本，契约 §8.1）──
  *
- * 本期无 AI 解答数据源。接线时只需：
- *   1) 在 qdata 的题目 key 下新增 value_name "ai_answer"（JSON 文本或纯文本），
- *      这样 DELETE /api/v1/questions/{id} 的 kv_delete_key 会连带清理，不留孤儿；
- *   2) 实现下面的 export_ai_answer()；
- *   3) 把 export_ai_available() 改为 return 1。
- * 四种渲染器已经写好 ai_answer 的输出分支，届时无需改动渲染代码。
+ * 存储：qdata 命名空间，key = 题目 id 十进制串，value_name = "ai_answer"，
+ * value 为 JSON 对象 {"answer":"…","publisher":"…","version":N}。与题目同 key，
+ * 题目删除（kv_delete_key 整键）时连带清理，不留孤儿。
+ *
+ * 读取容错：存储读取失败 → EXPORT_STORE_FAILED（不得 fail-open）；值损坏
+ * （非对象 JSON、必填字段缺失或类型不符、尾随垃圾）→ 按「缺失」处理，
+ * 该题渲染占位，不报错。渲染只读存储，不触发推理。
  */
 
-static char *export_ai_answer(sqlite3 *db, int question_id) {
-    (void)db;
-    (void)question_id;
-    return NULL;
+/* 返回 0=取得（*out 为 answer 文本，调用方 free）；1=缺失或值损坏（安全默认）；
+ * -1=存储读取失败（调用方映射 EXPORT_STORE_FAILED，不得 fail-open）。 */
+static int export_ai_answer(sqlite3 *db, int question_id, char **out) {
+    *out = NULL;
+    if (question_id <= 0) return 1;
+    if (db == NULL) return 1; /* 无连接：按缺失占位（安全默认，不泄露内容）。 */
+    char key[32];
+    int written = snprintf(key, sizeof key, "%d", question_id);
+    if (written <= 0 || (size_t)written >= sizeof key) return -1;
+
+    char *raw = NULL;
+    int rc = export_read_value(db, "qdata", key, "ai_answer", &raw);
+    if (rc != 0) return rc; /* 1=缺失；-1=存储错误。 */
+
+    cJSON *obj = cJSON_ParseWithOpts(raw, NULL, 1);
+    free(raw);
+    const cJSON *answer = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "answer") : NULL;
+    const cJSON *publisher = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "publisher") : NULL;
+    const cJSON *version = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "version") : NULL;
+    int valid = cJSON_IsString(answer) && answer->valuestring != NULL &&
+                answer->valuestring[0] != '\0' &&
+                cJSON_IsString(publisher) && cJSON_IsNumber(version) &&
+                version->valuedouble == (double)(long long)version->valuedouble;
+    if (!valid) {
+        cJSON_Delete(obj);
+        return 1; /* 值损坏按缺失：不输出该题 AI 解答。 */
+    }
+    char *text = strdup(answer->valuestring);
+    cJSON_Delete(obj);
+    if (text == NULL) return -1; /* OOM 按存储错误上报。 */
+    *out = text;
+    return 0;
 }
 
-int export_ai_available(void) { return 0; }
+int export_ai_available(void) { return 1; }
 
-/** 把 AI 解答注入试卷对象的题目副本（仅当数据源可用时调用）。 */
-static void export_attach_ai_answers(sqlite3 *db, cJSON *exam) {
+/* 把 AI 解答注入试卷对象的题目副本：有授权副本 → answer 文本；缺失/损坏 →
+ * 占位「（暂无已授权的 AI 解答）」。渲染器只在 include_ai 时输出该字段。
+ * 返回 0 成功；-1 存储读取失败（调用方映射 EXPORT_STORE_FAILED）。 */
+static int export_attach_ai_answers(sqlite3 *db, cJSON *exam) {
     cJSON *questions = cJSON_GetObjectItem(exam, "questions");
-    if (!cJSON_IsArray(questions)) return;
+    if (!cJSON_IsArray(questions)) return 0;
     int count = cJSON_GetArraySize(questions);
     for (int i = 0; i < count; i++) {
         cJSON *question = cJSON_GetArrayItem(questions, i);
         cJSON *qid = cJSON_GetObjectItem(question, "question_id");
         if (!cJSON_IsNumber(qid)) continue;
-        char *answer = export_ai_answer(db, qid->valueint);
-        if (answer == NULL) continue;
+        char *answer = NULL;
+        int rc = export_ai_answer(db, qid->valueint, &answer);
+        if (rc < 0) return -1;
+        const char *value = (rc == 0) ? answer : "（暂无已授权的 AI 解答）";
         if (cJSON_GetObjectItem(question, "ai_answer") == NULL) {
-            (void)cJSON_AddStringToObject(question, "ai_answer", answer);
+            (void)cJSON_AddStringToObject(question, "ai_answer", value);
         }
         free(answer);
     }
+    return 0;
 }
 
 /* ── 导出策略 ──
@@ -456,17 +491,17 @@ static int policy_key(int exam_id, char *buffer, size_t size) {
 
 /* 在既有 kv_get 接口上区分“未找到”和“存储错误”：
  * kv_get 找不到值时返回 NULL，随后用 value_name 列表确认该值是否真的不存在。 */
-static int export_read_value(sqlite3 *db, const char *key, const char *value_name,
-                             char **out) {
+static int export_read_value(sqlite3 *db, const char *namespace, const char *key,
+                             const char *value_name, char **out) {
     *out = NULL;
-    char *value = kv_get(db, EXPORT_NAMESPACE, key, value_name);
+    char *value = kv_get(db, namespace, key, value_name);
     if (value != NULL) {
         *out = value;
         return 0;
     }
 
     int count = 0;
-    char **names = kv_list_value_names(db, EXPORT_NAMESPACE, key, &count);
+    char **names = kv_list_value_names(db, namespace, key, &count);
     if (names == NULL) return -1;
     int found = 0;
     for (int i = 0; i < count; i++) {
@@ -488,7 +523,7 @@ int export_policy_get(sqlite3 *db, int exam_id, int *allow_export, int *allow_an
     if (policy_key(exam_id, key, sizeof key) != 0) return EXPORT_INVALID_REQUEST;
 
     char *raw = NULL;
-    int read_status = export_read_value(db, key, EXPORT_POLICY_VALUE, &raw);
+    int read_status = export_read_value(db, EXPORT_NAMESPACE, key, EXPORT_POLICY_VALUE, &raw);
     if (read_status < 0) return EXPORT_STORE_FAILED;
     if (read_status == 1) return EXPORT_OK; /* 未设置 → 默认允许导出、允许带答案 */
 
@@ -516,7 +551,7 @@ int export_policy_set(sqlite3 *db, int exam_id, int allow_export, int allow_answ
     if (policy_key(exam_id, key, sizeof key) != 0) return EXPORT_INVALID_REQUEST;
 
     char *name = NULL;
-    int read_status = export_read_value(db, key, "name", &name);
+    int read_status = export_read_value(db, EXPORT_NAMESPACE, key, "name", &name);
     if (read_status < 0) return EXPORT_STORE_FAILED;
     if (read_status == 1) return EXPORT_NOT_FOUND;
     free(name);
@@ -1376,10 +1411,15 @@ int export_render(sqlite3 *db, const cJSON *exam, const char *format,
     if (!export_format_supported(format)) return EXPORT_UNSUPPORTED_FORMAT;
     if (options->include_ai && !export_ai_available()) return EXPORT_OPTION_UNSUPPORTED;
 
-    /* 复制一份再注入 AI 解答，绝不改动调用方持有的试卷对象。 */
+    /* 复制一份再注入 AI 解答，绝不改动调用方持有的试卷对象。
+     * 仅 include_ai 时读取（ai=0 不触碰 qdata，避免无关的存储错误）。 */
     cJSON *copy = cJSON_Duplicate(exam, 1);
     if (copy == NULL) return EXPORT_RENDER_FAILED;
-    if (export_ai_available()) export_attach_ai_answers(db, copy);
+    if (options->include_ai && export_ai_available() &&
+        export_attach_ai_answers(db, copy) != 0) {
+        cJSON_Delete(copy);
+        return EXPORT_STORE_FAILED;
+    }
 
     Doc doc;
     doc_init(&doc);

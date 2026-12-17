@@ -40,7 +40,7 @@ typedef struct {
     int include_options;  /* 是否输出选项 */
     int include_answers;  /* 是否输出答案 */
     int include_analysis; /* 是否输出解析 */
-    int include_ai;       /* 是否输出 AI 解答（当前无数据源） */
+    int include_ai;       /* 是否输出 AI 解答（E1：读取 qdata 授权副本；缺失输出占位） */
 } ExportOptions;
 
 /** 二进制安全的渲染结果，export_buffer_free() 释放。 */
@@ -58,7 +58,7 @@ const char *export_format_extension(const char *format);
 /** @return Content-Type 头取值；format 非法返回 NULL。 */
 const char *export_format_content_type(const char *format);
 
-/** @return 1 表示 AI 解答数据源已就绪。当前恒为 0。 */
+/** @return 1 表示 AI 解答数据源已就绪（v1.1 起恒为 1，存储契约就绪；按题缺失属正常态）。 */
 int export_ai_available(void);
 
 /**
@@ -74,7 +74,7 @@ int export_policy_set(sqlite3 *db, int exam_id, int allow_export, int allow_answ
 
 /**
  * @brief 渲染试卷。
- * @param db      共享 sqlite3 连接（仅 AI 解答接线后使用，可为 NULL）。
+ * @param db      共享 sqlite3 连接（读取 qdata 的 AI 解答授权副本；NULL 时按缺失占位）。
  * @param exam    exams_get() 返回的试卷详情对象，调用方持有。
  * @param format  规范格式名（pdf / markdown / latex / docx）。
  * @param options 内容选项。
