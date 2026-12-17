@@ -1,3 +1,4 @@
+import { runConfig } from './runtime.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Config } from './config.js';
@@ -50,6 +51,7 @@ export class Jobs {
   }
   submit(request: Submission) {
     this.clean();
+    if (request.parameters?.cost_models) throw new ApiError(503,'AI_COST_ROUTING_REQUIRES_STREAMS','成本选模须使用持久化队列');
     if ((this.config.routingMode === 'teacher') !== (request.execution !== undefined)) {
       throw new ApiError(400, 'INVALID_EXECUTION_CONFIG', '内部执行配置不匹配');
     }
@@ -155,10 +157,8 @@ export class Jobs {
     try {
       const remaining = Math.floor(this.config.timeoutMs - (performance.now() - job.created));
       if (remaining <= 0) throw new ApiError(504, 'AI_TIMEOUT', '解答超时，请稍后重试');
-      const execution = job.request.execution;
-      const runConfig = { ...this.config, timeoutMs: remaining,
-        ...(execution ? { apiKey: execution.api_key, model: execution.model } : {}) };
-      job.run = startAgent(runConfig, job.request, job.conversation.messages, job.teaching);
+      const settings = { ...runConfig(this.config,job.request), timeoutMs: remaining };
+      job.run = startAgent(settings, job.request, job.conversation.messages, job.teaching);
       const result = await job.run.completion;
       if (job.status !== 'cancelled') {
         job.status = 'succeeded'; job.result = { ...result, messages: [] };

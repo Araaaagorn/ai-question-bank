@@ -138,6 +138,7 @@ const API = (() => {
       const err = new Error(data.error || ('请求失败 (' + res.status + ')'));
       err.status = res.status;
       err.code = data.code;
+      err.details = data;
       throw err;
     }
     return data;

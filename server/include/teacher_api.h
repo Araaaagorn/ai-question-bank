@@ -19,6 +19,8 @@ const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, i
 const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access);
 int teacher_api_refund(sqlite3 *db, sqlite3_int64 charge_id);
+/* Read-only isolated restore verification; no secrets returned or printed. */
+int teacher_api_verify_all(const AppConfig *cfg, sqlite3 *db);
 void teacher_api_clear(TeacherExecution *execution);
 void teacher_api_clear_request(cJSON *request);
 int teacher_api_error_status(const char *code);

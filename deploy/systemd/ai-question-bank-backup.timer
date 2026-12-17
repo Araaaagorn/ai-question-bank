@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily AI question bank backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=ai-question-bank-backup.service
+
+[Install]
+WantedBy=timers.target

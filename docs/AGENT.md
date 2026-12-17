@@ -426,3 +426,7 @@ main（受保护） ← PR（Squash merge） ← feat/fix/docs/... 分支
 - 根make lint/build/test同时覆盖C与Pi；单跑C可make -C server lint build test。
 
 新增teacher_api.c/h：独立API配置/加密/配额数据层，复用main共享连接；teacher_api_routes.c/h仅HTTP校验/序列化；routes.c仅改AI路由与提交桥接，不改题库handler。教师管理资格只看已登录teacher（用户已明确无需额外审核）。Key不加入prompt、历史或公开任务。teacher_api测试使用独立临时题库，不依赖真实.env。
+
+## M/O/T3-B 新增实现
+
+AI配置、独立安全判定、查重及管理员接口见 [ai-platform-delivery.md](ai-platform-delivery.md)，前端契约见 [ai-platform-api.md](ai-platform-api.md)。新业务/数据层为 ai_platform.c、ai_queue.c、ai_ops.c；Redis只传job_id，SQLite保存任务与完整上下文。配置只读，B2负责金额账本。备份/恢复仅操作新目录，见 [ai-recovery-drill.md](ai-recovery-drill.md)。make test包含临时真实Redis验收，系统依赖需redis-server≥6.2。

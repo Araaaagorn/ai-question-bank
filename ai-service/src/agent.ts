@@ -77,11 +77,12 @@ export function startAgent(config: Config, request: Submission, history: AgentMe
   let timedOut = false;
   const tools: AgentTool[] = teaching.mode === 'hint' ? [calculator] : [calculator, linearSolver, linearVerifier];
   const agent = new Agent({
-    initialState: { systemPrompt: teachingInstructions(teaching, tools.map(tool => tool.name)), model, tools,
+    initialState: { systemPrompt: teachingInstructions(teaching, tools.map(tool => tool.name)) + (config.templateText ? '\n可信教学模板：\n' + config.templateText : ''), model, tools,
                     messages: structuredClone(history), thinkingLevel: 'off' },
     streamFn: (selectedModel, context, options) => models.streamSimple(selectedModel, context, {
       ...options, apiKey: config.mock ? 'mock' : config.apiKey,
       maxTokens: config.maxOutputTokens, timeoutMs: config.timeoutMs,
+      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       maxRetries: 0, maxRetryDelayMs: 1000,
       fetch: async (input, init) => {
         const response = await fetch(input, init);

@@ -9,6 +9,7 @@
 #include "exams.h"
 #include "ids.h"
 #include "kv_store.h"
+#include "ai_platform.h"
 
 typedef struct {
     sqlite3 *db;
@@ -471,7 +472,25 @@ static int submit(Request *r, const cJSON *old) {
     Destination dst = {0};
     int id = 0;
     status = destination(r, old, &dst);
+    cJSON *check=cJSON_Duplicate(r->body,1),*safety=NULL;
+    if (check) {
+        cJSON_DeleteItemFromObjectCaseSensitive(check,"_actor");
+        cJSON_DeleteItemFromObjectCaseSensitive(check,"_attempt");
+        cJSON_AddNumberToObject(check,"_actor",r->user->user_id);
+        cJSON_AddNumberToObject(check,"_attempt",old ? number(old,"attempt")+1 : 1);
+        if (old && !item(check,"target_question_id")) cJSON_AddNumberToObject(check,"target_question_id",number(old,"target_question_id"));
+    }
+    if (status==200) status=check ? ai_submission_check(r->db,dst.teacher,fields,check,&safety,r->code) : 500;
+    cJSON_Delete(check);
+    if (status!=200) {
+        if (safety) attach(r->out,"safety",safety);
+        cJSON_Delete(dst.base); cJSON_Delete(fields);
+        if (status==299) return 299;
+        return status;
+    }
     if (status == 200) status = save_draft(r, old, fields, &dst, &id);
+    if (status==200 && ai_submission_mark(r->db,id,old ? number(old,"attempt")+1 : 1,fields,safety)) status=500;
+    cJSON_Delete(safety);
     cJSON_Delete(dst.base);
     cJSON_Delete(fields);
     if (status != 200) return status;
@@ -668,6 +687,7 @@ int submissions_handle(sqlite3 *db, struct MHD_Connection *conn, const SessionIn
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return status;
     }
+    if (status==299) { *code="DUPLICATE_WARNING"; *error="发现相似题目，请确认后继续"; return 409; }
     /* 沿用试卷侧最终一致清理，不能在投稿写事务内嵌套试卷事务。 */
     if (r.purge_id && exams_purge_question(db, r.purge_id) != EXAMS_OK)
         fprintf(stderr, "[exams] purge_question_failed (question_id=%d)\n", r.purge_id);

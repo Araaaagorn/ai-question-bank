@@ -340,3 +340,7 @@ try {
 提交、轮询与取消的路径、状态码和响应字段沿用本档案。C 内部采用有界异步 HTTP 队列，队列满返回 503 AI_BUSY，排队和网络执行共用 AI_REQUEST_TIMEOUT_MS 预算。503/504 或网络断开时保留已知 job_id；POST 结果不确定时避免自动重复提交。前端取消 HTTP 请求不保证取消已被 Pi 接受的模型任务，仍通过已有 DELETE job 接口取消已知任务。
 
 查看 [T3-A 运行与额度边界](t3a-async-chat.md) 获取配置、停机、退次和进程内队列限制。
+
+## 持久队列与参数扩展
+
+AI_TRANSPORT=streams时由C生成持久job_id，任意Pi恢复完整上下文。支持UUID v4 Idempotency-Key。新增配置、审核422/503、预算失败、恢复边界见 [ai-platform-api.md](ai-platform-api.md) 与 [ai-platform-delivery.md](ai-platform-delivery.md)。兼容HTTP路径保持原行为；成本路由要求streams。

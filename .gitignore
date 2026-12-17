@@ -9,6 +9,7 @@
 *.a
 *.so
 server/ai-question-bank-server
+server/credential-check
 server/bin/
 
 # ============ 运行时数据（不入库） ============
@@ -17,6 +18,13 @@ server/data/
 *.db
 *.db-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+backups/
+restore-drill/
+__pycache__/
 uploads/
 
 # ============ 日志 ============
@@ -38,5 +46,6 @@ pre-commit-test
 
 # Pi AI service
 ai-service/node_modules/
+ai-service/node_modules
 ai-service/dist/
 ai-service/eval/reports/

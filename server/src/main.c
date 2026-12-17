@@ -15,6 +15,9 @@
 #include "submissions.h"
 #include "auth.h"
 #include "audit.h"
+#include "ai_platform.h"
+#include "ai_queue.h"
+#include "ai_ops.h"
 
 int main(void) {
     /* ids.c 的原子取号依赖 SQLite >= 3.35（RETURNING 语法）。启动时提前校验并明确
@@ -92,6 +95,11 @@ int main(void) {
 
     if (submissions_init(db) != 0) {
         fprintf(stderr, "投稿存储初始化失败\n");
+        db_release(db); db_pool_close(); return 1;
+    }
+
+    if (ai_platform_init(db, &cfg) || ai_queue_init(db) || ai_ops_init(db, &cfg)) {
+        fprintf(stderr, "AI platform initialization failed\n");
         db_release(db); db_pool_close(); return 1;
     }
 

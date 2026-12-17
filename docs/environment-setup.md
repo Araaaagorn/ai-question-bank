@@ -120,3 +120,7 @@ python3 scripts/bench_static.py --url http://<服务器IP> --scenario rate --con
 | 服务器无法访问 8000 端口 | 检查防火墙/安全组放行 |
 | 前端页面 404 | 确认 `WEB_ROOT` 指向 `web/`（默认 `../web`，需在 `server/` 目录下运行） |
 | CI 检查名与分支保护 contexts 不一致 | `gh pr checks <PR号>` 查看后用实际名更新 `scripts/branch_protection.json` |
+
+## M/O/T3-B 运维
+
+新增Redis≥6.2与Python运维进程，配置及systemd模板见 [ai-platform-delivery.md](ai-platform-delivery.md)。定时备份、主密钥分渠道保管和隔离恢复验收见 [ai-recovery-drill.md](ai-recovery-drill.md)。
