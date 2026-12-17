@@ -4,19 +4,13 @@
 后由题目增删改（CRUD）PR 扩展出新增、修改、删除三个写接口，
 再由学生投稿审核 PR 扩展出学生新增待审与教师审核（approve/reject）。
 
+学生端使用 [投稿接口](submissions.md) 跟踪状态、查看意见、撤回、重提和建议改题。本文的 `/questions` 仍供旧客户端使用，旧协议的待审和驳回列表只列出有旧题号的投稿。
+
 ## 数据初始化
 
-- 启动时插入 5 道题：一元一次方程、导数、极限、牛顿第二定律、C 的 sizeof。
-- 包含 `content`、`options`、`answer`、`analysis`、`knowledge_points`、`type`。
-- 数据库存储沿用 `content/answer/analysis`，新增 `options`、`knowledge_points`（JSON 数组文本）、
-  `type` 与内部 `seed_key`。新增字段兼容旧的 questions 表。
-- `seed_key` 唯一索引保证重复启动不会重复插入，也不会覆盖已有题目的内容、答案或状态。
-- 旧库只增加字段与缺失的 seed，保留原有数据和 id。新库默认题目 id 为 1–5；
-  **前端必须使用列表返回的 id，不可硬编码 id 或题目数量。**
-- 本阶段 Demo 题目由管理员持有，teacher_id 从现有 admin 账号查询；不引入多租户功能。
-  `teacher_id`、`tags`、`status`、`created_at` 等已有字段继续保留，以便后续扩展。
-- 写接口新增的题目 id 由服务端分配（当前最大 id + 1），`teacher_id` 记录创建者，
-  `status` 固定为 `active`，不写入 `seed_key`。
+- 首次初始化 `qdata` 写入 5 道演示题，保留原有管理员归属。已有题库重启时不重写种子题，删除或修订可持久保留。
+- 服务端用 `counters` 原子取号。客户端必须使用返回的 ID，预留号和撤回可造成空号。
+- 生效题写入 `qdata`，旧投稿通过 `legacy_question_id` 保留旧地址。历史迁移和恢复步骤见 [投稿接口](submissions.md)。
 
 ## 接口契约（供题目列表页、对话页与接口文档维护者使用）
 
@@ -26,7 +20,7 @@
 读接口（GET 列表/详情）：管理员、教师、学生及现有有效会话使用相同的只读接口；
 非 active 题目的详情另按提交人/教师收口（见「GET /api/v1/questions/{id}」）。
 写接口：
-- `POST 新增`：任意已登录角色；`student` 提交的题目进入待审核（`pending`），不直接生效。
+- `POST 新增`：任意已登录角色；`student` 默认进入人工审核队列。指定教师时按该教师策略处理。
 - `PUT 修改` / `DELETE 删除`：仅 `teacher` 与 `admin`，`student` 返回 403。
 - `POST 审核（/api/v1/questions/{id}/review）`：仅 `teacher`，`student`/`admin` 返回 403。
 
@@ -38,7 +32,7 @@
 
 200 响应为 `{"questions":[题目对象,...]}`，按 id 升序返回题目；空列表返回 `{"questions":[]}`。
 默认仅返回 `status=active` 的题目。可选查询参数 `?status=active|pending|rejected`；
-`pending`/`rejected` 仅 `teacher`/`admin` 可查（`student` 返回 403），非法值返回 400。
+`pending`/`rejected` 仅有审核范围的 `teacher` 或 `admin` 可查（`student` 返回 403），非法值返回 400。
 本阶段无检索与分页。
 
 ### GET /api/v1/questions/{id}
@@ -64,12 +58,12 @@
 }
 ```
 
-列表中的题目对象与详情中的 `question` 对象字段和内容相同。
+默认列表与详情字段相同。生效题详情附加 `?include_version=1` 时，`question.version` 返回正整数。教师编辑页将其作为 `version` 一并 PUT，过期则返回 409。
 `type` 为 `single_choice` 或 `short_answer`；单选题 answer 是选项 label，
 简答题 answer 是文本且 options 为 `[]`；知识点始终为字符串数组。
 旧表迁移的记录缺少选项/知识点时以空数组返回，不捏造内容。
 
-详情可见性：`active` 题目对所有已登录角色可见；`pending`/`rejected` 题目仅 `teacher`/`admin`
+详情可见性：`active` 题目对所有已登录角色可见；`pending`/`rejected` 题目仅有审核范围的 `teacher` 或 `admin`
 或提交人本人（`submitted_by` 匹配当前用户）可见，否则返回 404（不泄露存在性）。
 
 ### POST /api/v1/questions（新增，任意登录角色）
@@ -98,7 +92,7 @@
 （knowledge_points 须为字符串数组）。
 
 成功：`201` + `{"question":{题目对象}}`（与 GET 详情同构）。
-`student` 提交的题目 `status=pending`（待审核），`teacher`/`admin` 提交的题目 `status=active`。
+`student` 默认 `status=pending`，指定目标教师并满足自动通过条件则为 `active`。`teacher`/`admin` 提交的题目 `status=active`。
 失败：`400` 请求体缺失/JSON 非法/字段校验失败；`401` 未登录；`500` 存储失败。
 
 ### PUT /api/v1/questions/{id}（teacher/admin，修改）
@@ -128,11 +122,9 @@
 失败：`400` 请求体缺失/JSON 非法/action 缺失或非法；`401` 未登录；`403` 学生越权；
 `404` 题目不存在/id 非法；`409` 题目不在待审核状态；`500` 存储失败。
 
-- `rejected` 为终态：学生无法修改、删除或重新提交自己的被拒稿；如需再次投稿需重新 `POST`。
-- `approve` 后题目归属（`teacher_id`）为审核教师，后续 AI 对话按该教师的配置与额度解析；
-  若该教师未配置 API 凭据，学生对该题的 AI 对话会返回「教师API不可用」。
-- 审核队列为**全局队列**：任意教师可审核任意学生投稿并成为该题归属教师；本阶段不建立师生/班级关系，
-  也不按「投稿学生所属教师」做隔离过滤。
+- 旧题号映射到唯一投稿，驳回后学生可在“我的投稿”查看原因并重提。旧教师 PUT 待审稿会递增轮次，已复核的稿件必须驳回重提才能改稿。
+- 教师与管理员保留旧题目 DELETE 清理权限。管理员在新投稿接口只读，新旧审核均限教师，定向稿只允许目标教师处理。
+- 不指定教师的新题进入公共人工队列。显式指定 `target_teacher_id` 时与新投稿执行相同的关闭、人工或自动策略。通过后的 `teacher_id` 决定 AI 路由。
 
 | 状态码 | 响应 | 场景 |
 | --- | --- | --- |
@@ -153,7 +145,8 @@ id 必须是正的十进制整数。客户端先登录，再 GET 列表，点击
 
 - `server/src/kv_store.c`：键值对存储层，namespace "qdata" 存储题目数据（content, options, answer, analysis, type, knowledge_points, status 等）。
 - `server/include/kv_store.h`：kv_store 查询接口和返回约定。
-- `server/src/routes.c`：严格匹配路由、有效会话校验、id 校验和 HTTP 状态映射，通过 `handle_questions` 调用 `kv_list_keys` / `kv_get_all` 组装列表与详情。
+- `server/src/routes.c`：严格匹配路由、有效会话校验、id 校验和 HTTP 状态映射，`handle_questions` 委托 `submissions.c` 统一控制事务。
+- `server/src/questions.c` 读写题目字段与整数版本，`submission_schema.c` 迁移旧稿和建索引。
 - `server/include/routes.h`：更新路由说明，沿用现有 route_dispatch 签名。
 - `server/src/db.c`：启动时通过 `db_seed_questions` 将 5 道固定题 seed 到 kv_store。
 - 现有 auth 模块负责会话；本模块没有重写认证、前端或 AI 模块。
@@ -188,6 +181,7 @@ HTTP 回归使用 Python 3 标准库（Ubuntu 与 ubuntu-latest 已提供），�
 | questions/case_7.sh | 部分更新保留未传字段；跨字段一致性校验 |
 | questions/case_8.sh | 删除后不可读、重复删除/非法 id 404 |
 | questions/case_9.sh | student 新增进待审、不能改删/审核；teacher 直接生效 |
+| questions/case_unit_submissions.sh | 独立双实例、审核竞争、事务回滚、版本保护、重启迁移与策略 |
 | questions/case_10.sh | 学生提交进待审队列；教师审核通过/拒绝；列表/详情状态过滤、越权收口与清理 |
 
 ## 联调交接与剩余人工验收

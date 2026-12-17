@@ -1,8 +1,13 @@
 /* ── 题目表单页（新增 / 编辑） ── */
 const QuestionFormPage = (() => {
   const $ = (id) => document.getElementById(id);
-  let currentId = null;
+  let editor = null;
   let currentType = 'single_choice';
+
+  function active(state) {
+    return state === editor && state.token === API.getToken() &&
+      !$('page-question-form').classList.contains('hidden');
+  }
 
   function isTeacherOrAdmin() {
     const user = API.getUser();
@@ -16,8 +21,7 @@ const QuestionFormPage = (() => {
     }
     /* 空/非法 id 不应请求 /questions/NaN，直接回题目列表 */
     if (id !== 'new') {
-      const num = parseInt(id, 10);
-      if (!isFinite(num) || num <= 0) {
+      if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
         navigate('#questions');
         return;
       }
@@ -28,21 +32,23 @@ const QuestionFormPage = (() => {
     $('page-chat').classList.add('hidden');
     $('page-question-form').classList.remove('hidden');
     $('questionFormError').classList.add('hidden');
-    currentId = id;
+    editor = { id, token: API.getToken() };
     resetForm();
     if (id === 'new') {
       $('questionFormTitle').textContent = '新增题目';
       $('questionId').value = '';
       setType('single_choice');
-      addOption('', '');
     } else {
       $('questionFormTitle').textContent = '编辑题目';
       $('questionId').value = id;
-      loadQuestion(id);
+      $('questionSaveBtn').disabled = true;
+      loadQuestion(editor);
     }
   }
 
   function resetForm() {
+    $('questionSaveBtn').disabled = false;
+    $('questionSaveBtn').textContent = '保 存';
     $('qfContent').value = '';
     $('qfAnalysis').value = '';
     $('qfAnswer').value = '';
@@ -83,10 +89,14 @@ const QuestionFormPage = (() => {
     if (row) row.remove();
   }
 
-  async function loadQuestion(id) {
+  async function loadQuestion(state) {
     try {
-      const data = await API.questionDetail(id);
-      const q = data.question || {};
+      const { question: q } = await API.questionDetail(state.id, { includeVersion: true });
+      if (!active(state)) return;
+      if (!q || (q.version !== undefined && (!Number.isSafeInteger(q.version) || q.version <= 0))) {
+        throw new Error('题目或版本无效，请重新加载。');
+      }
+      state.version = q.version;
       $('qfContent').value = q.content || '';
       $('qfAnalysis').value = q.analysis || '';
       $('qfAnswer').value = q.answer || '';
@@ -99,14 +109,16 @@ const QuestionFormPage = (() => {
         if (q.options.length === 0) addOption('', '');
         q.options.forEach((o) => addOption(o.label, o.text));
       }
+      $('questionSaveBtn').disabled = false;
     } catch (e) {
+      if (!active(state)) return;
       $('questionFormError').textContent = '加载题目失败：' + (e.message || '未知错误');
       $('questionFormError').classList.remove('hidden');
     }
   }
 
   function collectOptions() {
-    const rows = document.querySelectorAll('.q-option-row');
+    const rows = document.querySelectorAll('#qOptionsContainer .q-option-row');
     const options = [];
     rows.forEach((row) => {
       const label = row.querySelector('.q-opt-label-input').value.trim();
@@ -134,19 +146,25 @@ const QuestionFormPage = (() => {
 
   async function save() {
     const btn = $('questionSaveBtn');
+    const state = editor;
+    if (!state || !active(state) || btn.disabled) return;
     btn.disabled = true;
     btn.textContent = '保存中...';
     $('questionFormError').classList.add('hidden');
     try {
       const payload = collectPayload();
-      if (currentId === 'new') {
+      if (state.id === 'new') {
         await API.createQuestion(payload);
       } else {
-        await API.updateQuestion(currentId, payload);
+        if (state.version !== undefined) payload.version = state.version;
+        await API.updateQuestion(state.id, payload);
       }
-      navigate('#questions');
+      if (active(state)) navigate('#questions');
     } catch (e) {
-      $('questionFormError').textContent = '保存失败：' + (e.message || '未知错误');
+      if (!active(state)) return;
+      $('questionFormError').textContent = e.status === 409
+        ? '题目已更新，未覆盖新内容。请先复制当前修改，再重新打开题目核对。'
+        : '保存失败：' + (e.message || '未知错误');
       $('questionFormError').classList.remove('hidden');
       btn.disabled = false;
       btn.textContent = '保 存';

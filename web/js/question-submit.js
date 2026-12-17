@@ -1,54 +1,94 @@
-/* ── 学生投稿页 ──
- *
- * 契约：docs/questions.md（feat/student-question-review）
- *   POST /api/v1/questions 任意已登录角色可调用：
- *     student 提交 → status=pending 进入待审核队列，不直接生效；
- *     teacher/admin 提交 → status=active 直接生效。
- *
- * 字段 id 使用 qs* 前缀，避免与对话页详情区（q*）及题目表单页（qf*）重复。
- */
+/* 新题、改题建议、重提和教师修改后通过共用题目编辑器。只有首次新题可选教师。 */
 const QuestionSubmitPage = (() => {
   const $ = (id) => document.getElementById(id);
-  let currentType = 'single_choice';
+  let editor = null;
+  let currentType;
 
-  function role() {
-    const user = API.getUser();
-    return user ? user.role : null;
+  function active(state) {
+    return state === editor && state.token === API.getToken() &&
+      !$('page-question-submit').classList.contains('hidden');
   }
 
-  function show() {
-    if (!API.getToken()) {
-      navigate('#login');
-      return;
+  async function show({ targetId, submission, comment = '' } = {}) {
+    const teacher = API.getUser()?.role === 'teacher';
+    if (!API.getToken()) return navigate('#login');
+    if (submission) {
+      if (teacher ? !ReviewPage.canReview(submission) || submission.moderation_status
+        : API.getUser()?.role !== 'student' || submission.status !== 'rejected') return;
+      targetId = submission.target_question_id;
+    } else if (API.getUser()?.role !== 'student') {
+      return navigate('#questions');
     }
-    $('page-login').classList.add('hidden');
-    $('page-register').classList.add('hidden');
+    const state = editor = { targetId, submission, teacher, token: API.getToken() };
     $('navbar').classList.remove('hidden');
-    $('page-questions').classList.add('hidden');
-    $('page-chat').classList.add('hidden');
+    for (const page of ['login', 'register', 'questions', 'chat', 'review']) {
+      $('page-' + page).classList.add('hidden');
+    }
     $('page-question-submit').classList.remove('hidden');
+    $('questionSubmitForm').classList.add('hidden');
     $('questionSubmitError').classList.add('hidden');
     $('questionSubmitMsg').classList.add('hidden');
-    updateUserInfo();
-    resetForm();
+    $('questionSubmitTitle').textContent = teacher ? '修改后通过' : submission ? '修改并重新投稿'
+      : targetId ? '建议修改原题' : '投稿新题目';
+    const pickTeacher = !submission && !targetId;
+    $('qsTeacherGroup').classList.toggle('hidden', !pickTeacher);
+    $('qsCommentGroup').classList.toggle('hidden', !teacher);
+    $('qsComment').value = comment;
+    $('qsContext').classList.toggle('hidden', pickTeacher);
+    $('questionSubmitBtn').disabled = true;
+    $('questionSubmitCancelBtn').disabled = false;
+    try {
+      let description = '';
+      let original;
+      if (pickTeacher) {
+        const { teachers } = await API.submissionTeachers();
+        if (!active(state)) return;
+        $('qsTeacher').innerHTML = '<option value="">公共队列 · 教师人工审核</option>' +
+          teachers.map((t) => {
+            if (!Number.isSafeInteger(t.id) || t.id <= 0) return '';
+            const label = !t.allow_submission ? '已关闭' : t.require_review ? '人工审核' : '符合条件时自动通过';
+            return `<option value="${t.id}"${t.allow_submission ? '' : ' disabled'}>` +
+              `${escapeHtml(t.display_name || t.username)} #${t.id} · ${label}</option>`;
+          }).join('');
+        $('qsTeacher').value = '';
+      }
+      if (submission) {
+        description = ReviewPage.summary(submission);
+      }
+      if (targetId && !teacher) {
+        /* 重提时以当前原题重新为基准，保留上次建议方便学生核对后编辑。 */
+        const result = await API.submissionTarget(targetId);
+        if (!active(state)) return;
+        original = result.question;
+        if (!Number.isSafeInteger(original.version) || original.version < 1) {
+          throw new Error('无法确认原题版本，请刷新后重试。');
+        }
+        state.baseVersion = original.version;
+        description += `<strong>原题 #${targetId} · 当前版本 v${original.version}</strong>`;
+        if (submission && submission.base_question_version !== original.version) {
+          description += '<p class="form-hint is-error">原题已更新。下方保留了上次建议，请结合当前版本修改后再提交。</p>';
+        }
+        description += ReviewPage.comparison(original, submission);
+      }
+      if (teacher) description += ReviewPage.comparison(submission.base_question, submission);
+      $('qsContext').innerHTML = description;
+      fillForm(submission || original || {});
+      $('questionSubmitForm').classList.remove('hidden');
+      $('questionSubmitBtn').textContent = teacher ? '修改并通过' : submission ? '重新投稿' : '提交';
+      $('questionSubmitBtn').disabled = false;
+    } catch (e) {
+      if (active(state)) showError('加载失败，' + ReviewPage.errorMessage(e));
+    }
   }
 
-  function updateUserInfo() {
-    const user = API.getUser();
-    $('userInfo').textContent = user ? (user.name || user.username) : '';
-  }
-
-  function resetForm() {
-    $('qsContent').value = '';
-    $('qsAnalysis').value = '';
-    $('qsAnswer').value = '';
-    $('qsKnowledge').value = '';
+  function fillForm(q) {
+    $('qsContent').value = q.content || '';
+    $('qsAnalysis').value = q.analysis || '';
+    $('qsAnswer').value = q.answer || '';
+    $('qsKnowledge').value = (q.knowledge_points || []).join('，');
     $('qsOptionsContainer').innerHTML = '';
-    currentType = 'single_choice';
-    document.querySelectorAll('input[name="qsType"]').forEach((el) => {
-      el.checked = el.value === 'single_choice';
-    });
-    setType('single_choice');
+    (q.options || []).forEach((o) => addOption(o.label, o.text));
+    setType(q.type || 'single_choice');
   }
 
   function setType(type) {
@@ -56,84 +96,105 @@ const QuestionSubmitPage = (() => {
     document.querySelectorAll('input[name="qsType"]').forEach((el) => {
       el.checked = el.value === type;
     });
-    if (type === 'single_choice') {
-      $('qsOptionsSection').classList.remove('hidden');
-      if ($('qsOptionsContainer').children.length === 0) addOption('', '');
-    } else {
-      $('qsOptionsSection').classList.add('hidden');
-    }
+    $('qsOptionsSection').classList.toggle('hidden', type !== 'single_choice');
+    if (type === 'single_choice' && !$('qsOptionsContainer').children.length) addOption('A', '');
   }
 
   function addOption(label, text) {
-    const container = $('qsOptionsContainer');
     const div = document.createElement('div');
     div.className = 'q-option-row';
-    div.innerHTML = `<input type="text" class="q-opt-label-input" placeholder="label" value="${escapeHtml(label)}" />
-      <input type="text" class="q-opt-text-input" placeholder="选项文本" value="${escapeHtml(text)}" />
-      <button type="button" class="btn btn-sm btn-danger" onclick="QuestionSubmitPage.removeOption(this)">×</button>`;
-    container.appendChild(div);
-  }
-
-  function removeOption(btn) {
-    const row = btn.closest('.q-option-row');
-    if (row) row.remove();
-  }
-
-  function collectOptions() {
-    const options = [];
-    document.querySelectorAll('#qsOptionsContainer .q-option-row').forEach((row) => {
-      const label = row.querySelector('.q-opt-label-input').value.trim();
-      const text = row.querySelector('.q-opt-text-input').value.trim();
-      if (label && text) options.push({ label, text });
-    });
-    return options;
+    div.innerHTML = `<input type="text" class="q-opt-label-input" aria-label="选项标号" placeholder="标号" value="${escapeHtml(label)}" />
+      <input type="text" class="q-opt-text-input" aria-label="选项内容" placeholder="选项文本" value="${escapeHtml(text)}" />
+      <button type="button" class="btn btn-sm btn-danger" aria-label="删除选项" onclick="this.parentElement.remove()">×</button>`;
+    $('qsOptionsContainer').appendChild(div);
   }
 
   function collectPayload() {
-    const payload = {
+    const options = [];
+    if (currentType === 'single_choice') {
+      document.querySelectorAll('#qsOptionsContainer .q-option-row').forEach((row) => {
+        const label = row.querySelector('.q-opt-label-input').value.trim();
+        const text = row.querySelector('.q-opt-text-input').value.trim();
+        if (!label || !text) throw new Error('请补全或删除空选项。');
+        options.push({ label, text });
+      });
+    }
+    return {
       content: $('qsContent').value.trim(),
       analysis: $('qsAnalysis').value.trim(),
       answer: $('qsAnswer').value.trim(),
       type: currentType,
-      knowledge_points: $('qsKnowledge').value.split(/[,，]/).map((s) => s.trim()).filter((s) => s)
+      options,
+      knowledge_points: $('qsKnowledge').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
     };
-    payload.options = currentType === 'single_choice' ? collectOptions() : [];
-    return payload;
   }
 
   function showError(text) {
     $('questionSubmitError').textContent = text;
     $('questionSubmitError').classList.remove('hidden');
+    $('questionSubmitError').scrollIntoView?.({ block: 'nearest' });
   }
 
   async function submit() {
     const btn = $('questionSubmitBtn');
+    const state = editor;
+    if (!state || !active(state) || btn.disabled) return;
+    const { submission, teacher, targetId, baseVersion } = state;
     btn.disabled = true;
-    btn.textContent = '提交中...';
+    $('questionSubmitCancelBtn').disabled = true;
     $('questionSubmitError').classList.add('hidden');
-    $('questionSubmitMsg').classList.add('hidden');
     try {
       const payload = collectPayload();
-      const result = await API.createQuestion(payload);
-      const q = (result && result.question) || {};
-      if (q.status === 'pending') {
-        $('questionSubmitMsg').textContent = '已提交，等待教师审核通过后题目才会出现在题库中。';
+      let result;
+      if (teacher) {
+        const comment = $('qsComment').value.trim();
+        if (Array.from(comment).length > 1000) throw new Error('审核意见限 1000 字。');
+        result = await API.reviewSubmission(submission.id, {
+          action: 'approve', attempt: submission.attempt, question: payload, comment
+        });
       } else {
-        $('questionSubmitMsg').textContent = '题目已创建并生效。';
+        if (targetId) {
+          payload.base_question_version = baseVersion;
+          if (!submission) payload.target_question_id = targetId;
+        } else if (!submission && $('qsTeacher').value) {
+          payload.target_teacher_id = Number($('qsTeacher').value);
+        }
+        result = submission
+          ? await API.resubmit(submission.id, { ...payload, attempt: submission.attempt })
+          : await API.createSubmission(payload);
       }
+      if (!active(state)) return;
+      const s = result.submission;
+      const label = s.status === 'approved' ? '已通过并入库' : s.status === 'rejected' ? '已驳回'
+        : s.moderation_status === 'pending' ? '等待内容复核' : '等待教师审核';
+      const back = teacher ? '#review' : '#submissions';
+      $('questionSubmitMsg').innerHTML = `<strong>投稿 #${Number(s.id)} · ${label}</strong>
+        ${ReviewPage.summary(s)}
+        <div class="q-card-actions">
+          <a class="btn btn-secondary" href="${back}">${teacher ? '返回审核队列' : '我的投稿'}</a>
+          ${teacher ? '' : '<button class="btn btn-primary" onclick="QuestionSubmitPage.create()">继续投稿</button>'}
+        </div>`;
+      $('questionSubmitForm').classList.add('hidden');
       $('questionSubmitMsg').classList.remove('hidden');
-      resetForm();
-      /* 留在本页让用户看到结果提示；点「返回题库」去列表 */
+      $('questionSubmitMsg').scrollIntoView?.({ block: 'nearest' });
+      editor = null;
     } catch (e) {
-      showError('提交失败：' + (e.message || '未知错误'));
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '提 交';
+      if (active(state)) {
+        showError('提交失败，' + ReviewPage.errorMessage(e));
+        btn.disabled = false;
+        $('questionSubmitCancelBtn').disabled = false;
+      }
     }
   }
 
   function cancel() {
-    navigate('#questions');
+    if (editor?.submission) {
+      $('page-question-submit').classList.add('hidden');
+      $('page-review').classList.remove('hidden');
+    } else {
+      navigate('#questions');
+    }
+    editor = null;
   }
 
   function bindEvents() {
@@ -144,13 +205,8 @@ const QuestionSubmitPage = (() => {
     $('questionSubmitCancelBtn').addEventListener('click', cancel);
   }
 
-  if (typeof document !== 'undefined') {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', bindEvents);
-    } else {
-      bindEvents();
-    }
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindEvents);
+  else bindEvents();
 
-  return { show, submit, addOption, removeOption };
+  return { show, submit, addOption, create: () => navigate('#question-submit') };
 })();

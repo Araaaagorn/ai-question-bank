@@ -14,7 +14,7 @@
 
 | 模块 | 技术 | 说明 |
 | --- | --- | --- |
-| server（后端） | **C11** · libmicrohttpd · SQLite3 · libcurl · cJSON | HTTP 服务 + 存储 + AI 代理（API Key 不出后端） |
+| server（后端） | **C11** · libmicrohttpd · SQLite3 · libcurl · cJSON · OpenSSL · Argon2id | HTTP 服务 + 存储 + AI 代理（API Key 不出后端） |
 | ai-service | Node.js >=22.19 · TypeScript · Pi 0.84.1 | 内部模型执行、教学技能与异步队列 |
 | web（前端） | 纯 HTML / CSS / JS | 静态页面，由 C 服务端直接托管，无构建工具链 |
 | 构建 | GNU Make + gcc | 根 `Makefile` 统一分派各模块 |
@@ -47,7 +47,7 @@
 ### 在课程服务器（Linux）上
 
 ```bash
-# 1. 环境检查与系统依赖安装（gcc / make / libmicrohttpd / libcurl / sqlite3）
+# 1. 环境检查与系统依赖安装（gcc / make / libmicrohttpd / libcurl / sqlite3 / OpenSSL / libargon2）
 bash scripts/check_env.sh          # 先检查，缺什么看提示
 sudo bash scripts/install_env.sh   # 安装系统依赖（可只装缺的）
 
@@ -80,7 +80,7 @@ AI_REQUEST_TIMEOUT_MS=2000          # 内部HTTP总超时（含连接），毫�
 
 生产部署：复制 `server/.env.example` 为 `server/.env` 填写，由 systemd `EnvironmentFile` 加载。
 
-固定题目列表与详情的字段约定、登录要求及回归用例见 [docs/questions.md](docs/questions.md)。
+题目接口见 [docs/questions.md](docs/questions.md)。学生投稿、修改建议、教师审核与策略、多实例压测见 [docs/submissions.md](docs/submissions.md)。
 
 ## Pi Agent 后端
 

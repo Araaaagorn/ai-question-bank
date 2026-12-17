@@ -312,8 +312,8 @@ const API = (() => {
       if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
         throw new Error('密码至少 8 位，且必须包含字母和数字');
       }
-      if (['student', 'teacher', 'admin'].indexOf(role) === -1) {
-        throw new Error('角色值无效，仅支持 student/teacher/admin');
+      if (role !== 'student') {
+        throw new Error('仅支持自助注册学生账号');
       }
       if (MOCK_USERS.filter((u) => u.username === username).length > 0) {
         const err = new Error('用户名已存在');
@@ -867,6 +867,14 @@ const API = (() => {
     });
   }
 
+  function adminList(path, filters) {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value != null && value !== '') query.set(key, value);
+    }
+    return request('GET', path + '?' + query);
+  }
+
   /* ── 对外接口（签名与在线模式完全一致） ── */
   return {
     getToken,
@@ -921,6 +929,44 @@ const API = (() => {
       return withFallback(() => request('GET', '/auth/me'), mockMe);
     },
 
+    /* docs/accounts.md：账号变更和审计均只接受服务端真实结果。 */
+    profile() {
+      return request('GET', '/me/profile');
+    },
+
+    updateProfile(name) {
+      return request('PUT', '/me/profile', { name });
+    },
+
+    changePassword(payload) {
+      return request('PUT', '/me/password', payload);
+    },
+
+    adminUsers(filters) {
+      return adminList('/admin/users', filters);
+    },
+
+    createUser(payload) {
+      return request('POST', '/admin/users', payload);
+    },
+
+    adminUser(id) {
+      return request('GET', '/admin/users/' + encodeURIComponent(id));
+    },
+
+    updateUser(id, change) {
+      return request('PATCH', '/admin/users/' + encodeURIComponent(id), change);
+    },
+
+    resetUserPassword(id, password) {
+      return request('PUT', '/admin/users/' + encodeURIComponent(id) + '/password',
+        { new_password: password });
+    },
+
+    auditLogs(filters) {
+      return adminList('/admin/audit-logs', filters);
+    },
+
     /** 获取题目列表 GET /questions */
     questions(opts) {
       const status = opts && opts.status;
@@ -942,12 +988,48 @@ const API = (() => {
       );
     },
 
-    /** 获取题目详情 GET /questions/{id} */
-    questionDetail(id) {
-      return withFallback(
-        () => request('GET', '/questions/' + id),
-        () => mockQuestionDetail(id)
-      );
+    /* 投稿及审核必须使用同一在线数据源。网络异常不能伪造成功或回退到同号演示题。 */
+    submissionTeachers() {
+      return request('GET', '/submission-teachers');
+    },
+    submissionPolicy() {
+      return request('GET', '/teacher/submission-policy');
+    },
+    setSubmissionPolicy(policy) {
+      return request('PUT', '/teacher/submission-policy', policy);
+    },
+    submissionTarget(id) {
+      return request('GET', '/questions/' + id + '?include_version=1');
+    },
+    submissions({ page, status, studentId }) {
+      const query = new URLSearchParams({ page, page_size: 20 });
+      if (status) query.set('status', status);
+      if (studentId) query.set('student_id', studentId);
+      return request('GET', '/submissions?' + query);
+    },
+    submission(id) {
+      return request('GET', '/submissions/' + id);
+    },
+    createSubmission(payload) {
+      return request('POST', '/submissions', payload);
+    },
+    resubmit(id, payload) {
+      return request('PUT', '/submissions/' + id, payload);
+    },
+    withdrawSubmission(id, attempt, status) {
+      /* 同一轮内驳回也会改变状态。不能让旧的待审页直接删掉刚下发的意见。 */
+      const expected = new URLSearchParams({ attempt, status });
+      return request('DELETE', '/submissions/' + id + '?' + expected);
+    },
+    reviewSubmission(id, payload) {
+      return request('POST', '/submissions/' + id + '/review', payload);
+    },
+
+    /** 已删除题目返回真实 404。在线编辑时，即使断网也不能用同号演示题填充表单。 */
+    questionDetail(id, { includeVersion = false } = {}) {
+      const read = () => request('GET', '/questions/' + id + (includeVersion ? '?include_version=1' : ''));
+      if (includeVersion && !OFFLINE_PROTOCOL) return read();
+      return withOfflineFallback(read, () => mockQuestionDetail(id));
     },
 
     /** 查询 AI 使用权限 GET /ai/access（v1.2）
@@ -1149,10 +1231,9 @@ const API = (() => {
 
     /** 修改题目 PUT /questions/{id} */
     updateQuestion(id, payload) {
-      return withOfflineFallback(
-        () => request('PUT', '/questions/' + id, payload),
-        () => mockUpdateQuestion(id, payload)
-      );
+      const write = () => request('PUT', '/questions/' + id, payload);
+      if (payload.version !== undefined) return write();
+      return withOfflineFallback(write, () => mockUpdateQuestion(id, payload));
     },
 
     /** 删除题目 DELETE /questions/{id} */

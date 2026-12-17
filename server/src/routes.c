@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
@@ -26,40 +27,14 @@
 #include "db_pool.h"
 #include "http_server.h"
 #include "kv_store.h"
-#include "ids.h"
+#include "questions.h"
+#include "submissions.h"
 #include "exams.h"
 #include "export.h"
 #include "routes.h"
 
-/* ── 密码哈希（与 db.c 保持一致的算法和 salt） ── */
-#include <openssl/sha.h>
-
-static char *hash_password(const char *password, const char *salt) {
-    if (password == NULL) password = "";
-    if (salt == NULL) salt = "";
-
-    size_t plen = strlen(password);
-    size_t slen = strlen(salt);
-    size_t total = plen + slen;
-    char *input = malloc(total + 1);
-    if (input == NULL) return NULL;
-
-    memcpy(input, salt, slen);
-    memcpy(input + slen, password, plen);
-    input[total] = '\0';
-
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256((unsigned char *)input, total, digest);
-    free(input);
-
-    char *hex = malloc(SHA256_DIGEST_LENGTH * 2 + 1);
-    if (hex == NULL) return NULL;
-    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-        sprintf(hex + i * 2, "%02x", digest[i]);
-    }
-    hex[SHA256_DIGEST_LENGTH * 2] = '\0';
-    return hex;
-}
+#include "audit.h"
+#include "account_routes.h"
 
 /* ── JSON 工具 ── */
 
@@ -70,10 +45,34 @@ static char *json_get_string(const cJSON *root, const char *key) {
     return strdup(item->valuestring);
 }
 
+/* 每次同步分发都建立、销毁独立上下文，绝不跨入下一次 MHD 回调。
+ * 在统一 JSON 响应处采集真实 HTTP 状态，不以 MHD_YES 判断业务成功。
+ * 题卷不读取请求体；AI 只提取服务端回执的公开字段。 */
+typedef struct {
+    sqlite3 *db;
+    const char *module, *action, *method;
+    int actor;
+    char target[32];
+} RouteAudit;
+
+static _Thread_local RouteAudit *current_audit;
+
+static void record_response(int status, const char *json) {
+    RouteAudit *event = current_audit;
+    if (!event) return;
+    current_audit = NULL;
+    int rc = event->action
+        ? audit_record(event->db, event->actor, event->module, event->action,
+                       event->target[0] ? event->target : NULL, status)
+        : audit_chat(event->db, event->actor, event->method, status, json);
+    if (rc) fprintf(stderr, "[audit] %s 事件记录失败\n", event->module);
+}
+
 /* ── 响应工具 ── */
 
 static enum MHD_Result reply_json(struct MHD_Connection *conn, unsigned int code,
                                   const char *json) {
+    record_response((int)code, json);
     struct MHD_Response *resp = MHD_create_response_from_buffer(
         strlen(json), (void *)json, MHD_RESPMEM_MUST_COPY);
     if (resp == NULL) return MHD_NO;
@@ -99,274 +98,6 @@ static enum MHD_Result reply_error(struct MHD_Connection *conn, unsigned int cod
 }
 
 /* ── 路由处理器 ── */
-
-/* 检查密码强度：至少 8 位，包含字母和数字 */
-static int validate_password(const char *pw) {
-    if (pw == NULL) return 0;
-    size_t len = strlen(pw);
-    if (len < 8) return 0;
-    int has_letter = 0, has_digit = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (isalpha((unsigned char)pw[i])) has_letter = 1;
-        if (isdigit((unsigned char)pw[i])) has_digit = 1;
-    }
-    return has_letter && has_digit;
-}
-
-/* POST /api/v1/auth/register */
-static enum MHD_Result handle_register(struct MHD_Connection *conn,
-                                       const char *body, size_t body_len,
-                                       const AppConfig *cfg, sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    if (body == NULL || body[0] == '\0')
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-
-    char *username = json_get_string(root, "username");
-    char *password = json_get_string(root, "password");
-    char *confirm  = json_get_string(root, "confirm_password");
-    char *req_role = json_get_string(root, "role");  /* 可选 */
-    cJSON_Delete(root);
-
-    if (username == NULL || password == NULL || confirm == NULL) {
-        free(username);
-        free(password);
-        free(confirm);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "缺少 username、password 或 confirm_password");
-    }
-
-    /* 检查用户名是否为空白 */
-    if (strlen(username) == 0) {
-        free(username);
-        free(password);
-        free(confirm);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "用户名不能为空");
-    }
-
-    /* 检查两次密码一致 */
-    if (strcmp(password, confirm) != 0) {
-        free(username);
-        free(password);
-        free(confirm);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "两次输入的密码不一致");
-    }
-
-    /* 检查密码强度 */
-    if (!validate_password(password)) {
-        free(username);
-        free(password);
-        free(confirm);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "密码至少 8 位，且必须包含字母和数字");
-    }
-
-    /* 自助注册仅允许 student；teacher/admin 由管理员创建（防垂直越权）。 */
-    if (req_role != NULL && strcmp(req_role, "student") != 0) {
-        free(username);
-        free(password);
-        free(confirm);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "自助注册仅支持学生角色，教师/管理员账号由管理员创建");
-    }
-
-    /* 哈希密码（与 login 使用相同 salt） */
-    const char *salt = "ai-question-bank-demo-salt-2026";
-    char *hash = hash_password(password, salt);
-    free(password);
-    free(confirm);
-    if (hash == NULL) {
-        free(username);
-        free(req_role);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "服务器内部错误");
-    }
-
-    int ret = db_create_user(db, username, hash, req_role);
-    free(hash);
-    free(req_role);
-
-    if (ret == 1) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_CONFLICT, "用户名已存在");
-    }
-    if (ret != 0) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "注册失败，请稍后重试");
-    }
-
-    /* 注册成功后自动登录，为其创建 session */
-    char *user_json = db_query_user_by_username(db, username);
-    if (user_json == NULL) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "注册成功但查询用户失败");
-    }
-
-    cJSON *u_root = cJSON_Parse(user_json);
-    int    user_id = 0;
-    char  *db_role = NULL;
-    char  *db_name = NULL;
-    if (u_root) {
-        cJSON *id_item = cJSON_GetObjectItem(u_root, "id");
-        if (id_item && cJSON_IsNumber(id_item)) user_id = id_item->valueint;
-        db_role = json_get_string(u_root, "role");
-        db_name = json_get_string(u_root, "name");
-    }
-
-    char token_buf[SESSION_TOKEN_LEN + 1];
-    const char *token = NULL;
-    if (session_create(db, user_id, db_role ? db_role : "student",
-                       db_name ? db_name : username,
-                       token_buf, sizeof(token_buf)) == 0)
-        token = token_buf;
-
-    cJSON *resp = cJSON_CreateObject();
-    cJSON *user_obj = cJSON_CreateObject();
-    if (token && resp && user_obj) {
-        cJSON_AddStringToObject(resp, "token", token);
-        cJSON_AddNumberToObject(user_obj, "id", user_id);
-        cJSON_AddStringToObject(user_obj, "username", username);
-        cJSON_AddStringToObject(user_obj, "name", db_name ? db_name : username);
-        cJSON_AddStringToObject(user_obj, "role", db_role ? db_role : "student");
-        cJSON_AddItemToObject(resp, "user", user_obj);
-
-        char *out = cJSON_PrintUnformatted(resp);
-        enum MHD_Result result = reply_json(conn, MHD_HTTP_CREATED, out);
-        cJSON_free(out);
-        cJSON_Delete(resp);
-        free(user_json);
-        free(username);
-        free(db_role);
-        free(db_name);
-        return result;
-    }
-
-    cJSON_Delete(resp);
-    free(user_json);
-    free(username);
-    free(db_role);
-    free(db_name);
-    return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建会话失败");
-}
-
-/* POST /api/v1/admin/users：管理员创建账号（teacher/admin/student）。 */
-static enum MHD_Result handle_admin_create_user(struct MHD_Connection *conn,
-                                                const char *body, size_t body_len,
-                                                const AppConfig *cfg, sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    SessionInfo s_info;
-    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0)
-        return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "未登录或 token 已过期");
-    SessionInfo *s = &s_info;
-    if (strcmp(s->role, "admin") != 0)
-        return reply_error(conn, MHD_HTTP_FORBIDDEN, "仅管理员可执行此操作");
-
-    if (body == NULL || body[0] == '\0')
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-
-    char *username = json_get_string(root, "username");
-    char *password = json_get_string(root, "password");
-    char *confirm  = json_get_string(root, "confirm_password");
-    char *role     = json_get_string(root, "role");
-    cJSON_Delete(root);
-
-    if (username == NULL || password == NULL || confirm == NULL || role == NULL) {
-        free(username); free(password); free(confirm); free(role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "缺少 username、password、confirm_password 或 role");
-    }
-    if (username[0] == '\0') {
-        free(username); free(password); free(confirm); free(role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "用户名不能为空");
-    }
-    if (strcmp(password, confirm) != 0) {
-        free(username); free(password); free(confirm); free(role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "两次输入的密码不一致");
-    }
-    if (!validate_password(password)) {
-        free(username); free(password); free(confirm); free(role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "密码至少 8 位，且必须包含字母和数字");
-    }
-    if (strcmp(role, "student") != 0 && strcmp(role, "teacher") != 0 &&
-        strcmp(role, "admin") != 0) {
-        free(username); free(password); free(confirm); free(role);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "角色值无效，仅支持 student/teacher/admin");
-    }
-
-    const char *salt = "ai-question-bank-demo-salt-2026";
-    char *hash = hash_password(password, salt);
-    free(password);
-    free(confirm);
-    if (hash == NULL) {
-        free(username); free(role);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "服务器内部错误");
-    }
-
-    int ret = db_create_user(db, username, hash, role);
-    free(hash);
-    free(role);
-    if (ret == 1) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_CONFLICT, "用户名已存在");
-    }
-    if (ret != 0) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建用户失败");
-    }
-
-    /* 管理员代他人创建，不自动登录，仅返回用户信息。 */
-    char *user_json = db_query_user_by_username(db, username);
-    if (user_json == NULL) {
-        free(username);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建成功但查询用户失败");
-    }
-    cJSON *u_root = cJSON_Parse(user_json);
-    free(user_json);
-    int user_id = 0; char *db_role = NULL; char *db_name = NULL;
-    if (u_root) {
-        cJSON *id_item = cJSON_GetObjectItem(u_root, "id");
-        if (id_item && cJSON_IsNumber(id_item)) user_id = id_item->valueint;
-        db_role = json_get_string(u_root, "role");
-        db_name = json_get_string(u_root, "name");
-    }
-
-    cJSON *resp = cJSON_CreateObject();
-    cJSON *user_obj = cJSON_CreateObject();
-    if (resp && user_obj) {
-        cJSON_AddNumberToObject(user_obj, "id", user_id);
-        cJSON_AddStringToObject(user_obj, "username", username);
-        cJSON_AddStringToObject(user_obj, "name", db_name ? db_name : username);
-        cJSON_AddStringToObject(user_obj, "role", db_role ? db_role : "student");
-        cJSON_AddItemToObject(resp, "user", user_obj);
-        char *out = cJSON_PrintUnformatted(resp);
-        cJSON_Delete(resp);
-        cJSON_Delete(u_root);
-        free(username); free(db_role); free(db_name);
-        enum MHD_Result result = reply_json(conn, MHD_HTTP_CREATED, out);
-        cJSON_free(out);
-        return result;
-    }
-    cJSON_Delete(resp);
-    cJSON_Delete(user_obj);
-    cJSON_Delete(u_root);
-    free(username); free(db_role); free(db_name);
-    return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建用户响应失败");
-}
 
 /* GET /api/v1/health
  * T2-D 可观测性：在原有 status/service 之上补充实例标识、运行时长、
@@ -423,111 +154,6 @@ static enum MHD_Result handle_health(struct MHD_Connection *conn,
     return ret;
 }
 
-/* POST /api/v1/auth/login */
-static enum MHD_Result handle_login(struct MHD_Connection *conn,
-                                    const char *body, size_t body_len,
-                                    const AppConfig *cfg, sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    if (body == NULL || body[0] == '\0')
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-
-    char *username = json_get_string(root, "username");
-    char *password = json_get_string(root, "password");
-    cJSON_Delete(root);
-
-    if (username == NULL || password == NULL) {
-        free(username);
-        free(password);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "缺少 username 或 password");
-    }
-
-    /* 查询数据库中存储的 password_hash */
-    char *stored_hash = db_query_password_hash(db, username);
-    if (stored_hash == NULL) {
-        free(username);
-        free(password);
-        return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "用户名或密码错误");
-    }
-
-    /* 对用户输入的密码做相同哈希计算后比较 */
-    const char *salt = "ai-question-bank-demo-salt-2026";
-    char *input_hash = hash_password(password, salt);
-
-    int matched = (input_hash != NULL && strcmp(input_hash, stored_hash) == 0);
-
-    free(stored_hash);
-    free(input_hash);
-
-    if (!matched) {
-        free(username);
-        free(password);
-        return reply_error(conn, MHD_HTTP_UNAUTHORIZED, "用户名或密码错误");
-    }
-
-    /* 查询用户信息用于创建 session */
-    char *user_json = db_query_user_by_username(db, username);
-    if (user_json == NULL) {
-        free(username);
-        free(password);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "查询用户信息失败");
-    }
-
-    /* 解析 user_json 提取 user_id、role、name */
-    cJSON *u_root = cJSON_Parse(user_json);
-    int    user_id = 0;
-    char  *role = NULL;
-    char  *name = NULL;
-    if (u_root) {
-        cJSON *id_item = cJSON_GetObjectItem(u_root, "id");
-        if (id_item && cJSON_IsNumber(id_item)) user_id = id_item->valueint;
-        role = json_get_string(u_root, "role");
-        name = json_get_string(u_root, "name");
-    }
-
-    char token_buf[SESSION_TOKEN_LEN + 1];
-    const char *token = NULL;
-    if (session_create(db, user_id, role ? role : "", name ? name : "",
-                       token_buf, sizeof(token_buf)) == 0)
-        token = token_buf;
-
-    cJSON *resp = cJSON_CreateObject();
-    cJSON *user_obj = cJSON_CreateObject();
-    if (token && resp && user_obj) {
-        cJSON_AddStringToObject(resp, "token", token);
-        cJSON_AddNumberToObject(user_obj, "id", user_id);
-        cJSON_AddStringToObject(user_obj, "username", username);
-        cJSON_AddStringToObject(user_obj, "name", name ? name : "");
-        cJSON_AddStringToObject(user_obj, "role", role ? role : "");
-        cJSON_AddItemToObject(resp, "user", user_obj);
-
-        char *out = cJSON_PrintUnformatted(resp);
-        enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, out);
-        cJSON_free(out);
-        cJSON_Delete(resp);
-        free(user_json);
-        free(username);
-        free(password);
-        free(role);
-        free(name);
-        return ret;
-    }
-
-    cJSON_Delete(resp);
-    free(user_json);
-    free(username);
-    free(password);
-    free(role);
-    free(name);
-    return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "创建会话失败");
-}
-
 /* POST /api/v1/auth/logout */
 static enum MHD_Result handle_logout(struct MHD_Connection *conn, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
@@ -571,55 +197,6 @@ static enum MHD_Result handle_me(struct MHD_Connection *conn, sqlite3 *db) {
 }
 
 
-/* ── 固定题目接口（管理员与学生使用同一只读接口） ── */
-
-static cJSON *kv_to_question(const char *key, sqlite3 *db) {
-    char *json = kv_get_all(db, "qdata", key);
-    if (json == NULL) return NULL;
-
-    cJSON *arr = cJSON_Parse(json);
-    cJSON_free(json);
-    if (arr == NULL || !cJSON_IsArray(arr)) { cJSON_Delete(arr); return NULL; }
-
-    /* 无数据 = 题目不存在 */
-    int size = cJSON_GetArraySize(arr);
-    if (size == 0) { cJSON_Delete(arr); return NULL; }
-
-    cJSON *obj = cJSON_CreateObject();
-    if (obj == NULL) { cJSON_Delete(arr); return NULL; }
-    {
-        int id_val;
-        if (kv_str_to_int(key, &id_val) == 0 && id_val > 0)
-            cJSON_AddNumberToObject(obj, "id", id_val);
-        else
-            cJSON_AddNumberToObject(obj, "id", 0);
-    }
-
-    for (int i = 0; i < size; i++) {
-        cJSON *item = cJSON_GetArrayItem(arr, i);
-        cJSON *name = cJSON_GetObjectItem(item, "name");
-        cJSON *val  = cJSON_GetObjectItem(item, "value");
-        if (name == NULL || val == NULL || !cJSON_IsString(name) || !cJSON_IsString(val))
-            continue;
-        const char *n = name->valuestring;
-        const char *v = val->valuestring;
-        /* 跳过内部字段 */
-        if (strcmp(n, "seed_key") == 0 || strcmp(n, "teacher_id") == 0 ||
-            strcmp(n, "submitted_by") == 0 || strcmp(n, "reviewed_by") == 0)
-            continue;
-        if (strcmp(n, "options") == 0 || strcmp(n, "knowledge_points") == 0) {
-            cJSON *parsed = cJSON_Parse(v);
-            cJSON_AddItemToObject(obj, n, parsed ? parsed : cJSON_CreateArray());
-        } else {
-            cJSON_AddStringToObject(obj, n, v);
-        }
-    }
-    cJSON_Delete(arr);
-    return obj;
-}
-
-/* ── 题目写操作辅助 ── */
-
 /* 解析 /{prefix}{id} 的 id。
  * 成功返回正数；失败返回 0（已向 conn 发送 404 响应，body 为 not_found_json）。 */
 static long long parse_path_id(struct MHD_Connection *conn, const char *url,
@@ -645,651 +222,80 @@ static long long parse_path_id(struct MHD_Connection *conn, const char *url,
     return id;
 }
 
-/* 计算下一个题目 id：由 counters 表原子自增（并发安全）。失败返回 -1。 */
-static int next_question_id(sqlite3 *db) {
-    int id = 0;
-    return id_next(db, "qdata", &id) == 0 ? id : -1;
-}
+static int contains_null_escape(const char *body, size_t length);
 
-/* 从已解析的请求体中校验并提取题目字段。
- * 规则对齐 docs/questions.md 与 tests 的 check_question：
- *   content 必填非空；type ∈ {single_choice, short_answer}；
- *   single_choice 的 options 为非空 {label,text} 数组且 answer 为某 label；
- *   short_answer 的 options 必须为空数组；knowledge_points 为字符串数组（可选）。
- * 成功返回 0；失败返回 -1（已向 conn 发送 400 响应）。
- * 输出参数均为 malloc 副本（analysis 可为 NULL），调用者负责释放。 */
-static int extract_question_fields(struct MHD_Connection *conn,
-                                   const cJSON *root,
-                                   char **out_content,
-                                   char **out_type,
-                                   char **out_answer,
-                                   char **out_analysis,
-                                   char **out_options_json,
-                                   char **out_kp_json) {
-    *out_content = *out_type = *out_answer = *out_analysis = NULL;
-    *out_options_json = *out_kp_json = NULL;
-
-    char *content = json_get_string(root, "content");
-    if (content == NULL || content[0] == '\0') {
-        free(content);
-        reply_error(conn, MHD_HTTP_BAD_REQUEST, "content 为必填非空字段");
-        return -1;
-    }
-
-    char *type = json_get_string(root, "type");
-    if (type == NULL || (strcmp(type, "single_choice") != 0 &&
-                         strcmp(type, "short_answer") != 0)) {
-        free(content);
-        free(type);
-        reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                    "type 仅支持 single_choice 或 short_answer");
-        return -1;
-    }
-
-    char *answer = json_get_string(root, "answer");
-    if (answer == NULL || answer[0] == '\0') {
-        free(content);
-        free(type);
-        free(answer);
-        reply_error(conn, MHD_HTTP_BAD_REQUEST, "answer 为必填非空字段");
-        return -1;
-    }
-
-    char *analysis = json_get_string(root, "analysis");  /* 可选 */
-
-    /* options：single_choice 必须为非空 {label,text} 数组；short_answer 必须为空数组 */
-    cJSON *options = cJSON_GetObjectItem(root, "options");
-    char *options_json = NULL;
-    if (options != NULL) {
-        if (!cJSON_IsArray(options)) {
-            free(content); free(type); free(answer); free(analysis);
-            reply_error(conn, MHD_HTTP_BAD_REQUEST, "options 必须为数组");
-            return -1;
-        }
-        int n = cJSON_GetArraySize(options);
-        if (strcmp(type, "single_choice") == 0) {
-            if (n == 0) {
-                free(content); free(type); free(answer); free(analysis);
-                reply_error(conn, MHD_HTTP_BAD_REQUEST, "单选题至少需要 1 个选项");
-                return -1;
-            }
-            int answer_in_options = 0;
-            for (int i = 0; i < n; i++) {
-                cJSON *item = cJSON_GetArrayItem(options, i);
-                cJSON *label = item ? cJSON_GetObjectItem(item, "label") : NULL;
-                cJSON *text  = item ? cJSON_GetObjectItem(item, "text") : NULL;
-                if (!cJSON_IsObject(item) || label == NULL || !cJSON_IsString(label) ||
-                    label->valuestring[0] == '\0' || text == NULL || !cJSON_IsString(text) ||
-                    text->valuestring[0] == '\0') {
-                    free(content); free(type); free(answer); free(analysis);
-                    reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                                "每个选项需包含非空的 label 与 text");
-                    return -1;
-                }
-                if (strcmp(label->valuestring, answer) == 0) answer_in_options = 1;
-            }
-            if (!answer_in_options) {
-                free(content); free(type); free(answer); free(analysis);
-                reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                            "answer 必须是某个选项的 label");
-                return -1;
-            }
-        } else {
-            if (n != 0) {
-                free(content); free(type); free(answer); free(analysis);
-                reply_error(conn, MHD_HTTP_BAD_REQUEST, "简答题 options 必须为空数组");
-                return -1;
-            }
-        }
-        options_json = cJSON_PrintUnformatted(options);
-    } else if (strcmp(type, "single_choice") == 0) {
-        free(content); free(type); free(answer); free(analysis);
-        reply_error(conn, MHD_HTTP_BAD_REQUEST, "单选题必须提供 options");
-        return -1;
-    } else {
-        options_json = strdup("[]");
-    }
-
-    /* knowledge_points：可选字符串数组 */
-    cJSON *kp = cJSON_GetObjectItem(root, "knowledge_points");
-    char *kp_json = NULL;
-    if (kp != NULL) {
-        if (!cJSON_IsArray(kp)) {
-            free(content); free(type); free(answer); free(analysis);
-            cJSON_free(options_json);
-            reply_error(conn, MHD_HTTP_BAD_REQUEST, "knowledge_points 必须为数组");
-            return -1;
-        }
-        for (int i = 0; i < cJSON_GetArraySize(kp); i++) {
-            cJSON *item = cJSON_GetArrayItem(kp, i);
-            if (!cJSON_IsString(item)) {
-                free(content); free(type); free(answer); free(analysis);
-                cJSON_free(options_json);
-                reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                            "knowledge_points 必须为字符串数组");
-                return -1;
-            }
-        }
-        kp_json = cJSON_PrintUnformatted(kp);
-    } else {
-        kp_json = strdup("[]");
-    }
-
-    *out_content = content;
-    *out_type = type;
-    *out_answer = answer;
-    *out_analysis = analysis;
-    *out_options_json = options_json;
-    *out_kp_json = kp_json;
-    return 0;
-}
-
-static void free_question_fields(char *content, char *type, char *answer,
-                                 char *analysis, char *options_json,
-                                 char *kp_json) {
-    free(content);
-    free(type);
-    free(answer);
-    free(analysis);
-    cJSON_free(options_json);
-    cJSON_free(kp_json);
-}
-
-/* POST /api/v1/questions：新增题目（任意登录角色，学生提交进入待审核） */
-static enum MHD_Result handle_question_create(struct MHD_Connection *conn,
-                                              const char *body, size_t body_len,
-                                              const AppConfig *cfg,
-                                              const SessionInfo *s, sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    if (body == NULL || body[0] == '\0')
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-
-    char *content, *type, *answer, *analysis, *options_json, *kp_json;
-    if (extract_question_fields(conn, root, &content, &type, &answer,
-                                &analysis, &options_json, &kp_json) != 0) {
-        cJSON_Delete(root);
-        return MHD_YES;
-    }
-    cJSON_Delete(root);
-
-    int id = next_question_id(db);
-    if (id <= 0) {
-        free_question_fields(content, type, answer, analysis, options_json, kp_json);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "create question failed");
-    }
-
-    char key[32];
-    snprintf(key, sizeof(key), "%d", id);
-    char uid[32];
-    snprintf(uid, sizeof(uid), "%d", s->user_id);
-
-    /* 学生提交进入待审核队列，教师/管理员提交直接生效（active）。 */
-    const int is_student = (strcmp(s->role, "student") == 0);
-    const char *status = is_student ? "pending" : "active";
-    const char *owner_id = is_student ? "" : uid;
-
-    if (kv_set(db, "qdata", key, "content", content) != 0 ||
-        kv_set(db, "qdata", key, "options", options_json) != 0 ||
-        kv_set(db, "qdata", key, "answer", answer) != 0 ||
-        kv_set(db, "qdata", key, "analysis",
-               analysis ? analysis : "") != 0 ||
-        kv_set(db, "qdata", key, "type", type) != 0 ||
-        kv_set(db, "qdata", key, "knowledge_points", kp_json) != 0 ||
-        kv_set(db, "qdata", key, "teacher_id", owner_id) != 0 ||
-        kv_set(db, "qdata", key, "status", status) != 0 ||
-        kv_set(db, "qdata", key, "submitted_by", uid) != 0) {
-        free_question_fields(content, type, answer, analysis, options_json, kp_json);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "create question failed");
-    }
-    free_question_fields(content, type, answer, analysis, options_json, kp_json);
-
-    cJSON *question = kv_to_question(key, db);
-    if (question == NULL) {
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "create question failed");
-    }
-    cJSON *resp = cJSON_CreateObject();
-    if (resp == NULL) {
-        cJSON_Delete(question);
-        return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "{\"error\":\"oom\"}");
-    }
-    cJSON_AddItemToObject(resp, "question", question);
-    char *json = cJSON_PrintUnformatted(resp);
-    cJSON_Delete(resp);
-    enum MHD_Result ret = reply_json(conn, MHD_HTTP_CREATED, json);
-    cJSON_free(json);
-    return ret;
-}
-
-/* PUT /api/v1/questions/{id}：修改题目（teacher/admin；部分更新，未提供字段保留） */
-static enum MHD_Result handle_question_update(struct MHD_Connection *conn,
-                                              const char *url, const char *body,
-                                              size_t body_len, const AppConfig *cfg,
-                                              sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    long long id = parse_path_id(conn, url, "/api/v1/questions/",
-                                 "{\"error\":\"question not found\"}");
-    if (id == 0) return MHD_YES;
-
-    char key[32];
-    snprintf(key, sizeof(key), "%lld", id);
-
-    /* 目标题目必须存在 */
-    cJSON *old = kv_to_question(key, db);
-    if (old == NULL) {
-        return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
-    }
-
-    if (body == NULL || body[0] == '\0') {
-        cJSON_Delete(old);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-    }
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL) {
-        cJSON_Delete(old);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-    }
-
-    /* 合并：以旧题为基，请求体中出现的字段覆盖（id 不可修改） */
-    cJSON *merged = cJSON_Duplicate(old, 1);
-    cJSON_Delete(old);
-    if (merged == NULL) {
-        cJSON_Delete(root);
-        return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "{\"error\":\"oom\"}");
-    }
-    cJSON_DeleteItemFromObject(merged, "id");
-
-    static const char *editable[] = {
-        "content", "answer", "analysis", "type",
-        "options", "knowledge_points"
-    };
-    for (size_t i = 0; i < sizeof(editable) / sizeof(editable[0]); i++) {
-        cJSON *item = cJSON_GetObjectItem(root, editable[i]);
-        if (item != NULL) {
-            cJSON_DeleteItemFromObject(merged, editable[i]);
-            cJSON_AddItemToObject(merged, editable[i], cJSON_Duplicate(item, 1));
-        }
-    }
-    /* 请求体必须包含至少一个可更新字段（空对象视为非法） */
-    int has_field = 0;
-    for (size_t i = 0; i < sizeof(editable) / sizeof(editable[0]); i++) {
-        if (cJSON_GetObjectItem(root, editable[i]) != NULL) {
-            has_field = 1;
-            break;
-        }
-    }
-    if (!has_field) {
-        cJSON_Delete(root);
-        cJSON_Delete(merged);
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "请求体未包含任何可更新字段");
-    }
-    cJSON_Delete(root);
-
-    /* 用合并后的完整负载做统一校验，保证 answer/options/type 一致 */
-    char *content, *type, *answer, *analysis, *options_json, *kp_json;
-    if (extract_question_fields(conn, merged, &content, &type, &answer,
-                                &analysis, &options_json, &kp_json) != 0) {
-        cJSON_Delete(merged);
-        return MHD_YES;
-    }
-    cJSON_Delete(merged);
-
-    if (kv_set(db, "qdata", key, "content", content) != 0 ||
-        kv_set(db, "qdata", key, "options", options_json) != 0 ||
-        kv_set(db, "qdata", key, "answer", answer) != 0 ||
-        kv_set(db, "qdata", key, "analysis",
-               analysis ? analysis : "") != 0 ||
-        kv_set(db, "qdata", key, "type", type) != 0 ||
-        kv_set(db, "qdata", key, "knowledge_points", kp_json) != 0) {
-        free_question_fields(content, type, answer, analysis, options_json, kp_json);
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "update question failed");
-    }
-    free_question_fields(content, type, answer, analysis, options_json, kp_json);
-
-    cJSON *question = kv_to_question(key, db);
-    if (question == NULL) {
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "update question failed");
-    }
-    cJSON *resp = cJSON_CreateObject();
-    if (resp == NULL) {
-        cJSON_Delete(question);
-        return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "{\"error\":\"oom\"}");
-    }
-    cJSON_AddItemToObject(resp, "question", question);
-    char *json = cJSON_PrintUnformatted(resp);
-    cJSON_Delete(resp);
-    enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, json);
-    cJSON_free(json);
-    return ret;
-}
-
-/* DELETE /api/v1/questions/{id}：删除题目（teacher/admin） */
-static enum MHD_Result handle_question_delete(struct MHD_Connection *conn,
-                                              const char *url,
-                                              const AppConfig *cfg, sqlite3 *db) {
-    (void)cfg;
-    long long id = parse_path_id(conn, url, "/api/v1/questions/",
-                                 "{\"error\":\"question not found\"}");
-    if (id == 0) return MHD_YES;
-
-    char key[32];
-    snprintf(key, sizeof(key), "%lld", id);
-
-    cJSON *question = kv_to_question(key, db);
-    if (question == NULL) {
-        return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
-    }
-    cJSON_Delete(question);
-
-    if (kv_delete_key(db, "qdata", key) != 0) {
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "delete question failed");
-    }
-
-    /* 题目删除联动（docs/exams.md §11，口径 E）：从所有试卷移除该引用并重排 position。
-     * 题目已删除成功，试卷侧清理失败只是可修复的最终一致数据，
-     * 不回滚为 500，只记录固定分类日志（不含用户内容）。 */
-    if (exams_purge_question(db, (int)id) != EXAMS_OK) {
-        fprintf(stderr, "[exams] purge_question_failed (question_id=%d)\n", (int)id);
-    }
-
-    return reply_json(conn, MHD_HTTP_OK, "{\"status\":\"ok\"}");
-}
-
-/* 判断字符串是否以给定后缀结尾。 */
+/* 判断字符串是否以给定后缀结尾。dispatch_audited 依赖此工具函数。 */
 static int str_ends_with(const char *s, const char *suffix) {
     size_t slen = strlen(s);
     size_t xlen = strlen(suffix);
     return slen >= xlen && strcmp(s + slen - xlen, suffix) == 0;
 }
 
-/* 解析 /api/v1/questions/{id}/review 中的题目 id。
- * 成功返回正数；失败返回 0（已向 conn 发送 404 响应）。 */
-static long long parse_review_question_id(struct MHD_Connection *conn,
-                                          const char *url) {
-    static const char prefix[] = "/api/v1/questions/";
-    static const char suffix[] = "/review";
-    const size_t plen = sizeof(prefix) - 1;
-    const size_t slen = sizeof(suffix) - 1;
-
-    if (strncmp(url, prefix, plen) != 0) {
-        reply_json(conn, MHD_HTTP_NOT_FOUND, "{\"error\":\"question not found\"}");
-        return 0;
-    }
-    size_t ulen = strlen(url);
-    if (ulen <= plen + slen || strcmp(url + ulen - slen, suffix) != 0) {
-        reply_json(conn, MHD_HTTP_NOT_FOUND, "{\"error\":\"question not found\"}");
-        return 0;
-    }
-
-    const char *id_start = url + plen;
-    size_t id_len = ulen - plen - slen;
-    char idbuf[32];
-    if (id_len >= sizeof(idbuf)) {
-        reply_json(conn, MHD_HTTP_NOT_FOUND, "{\"error\":\"question not found\"}");
-        return 0;
-    }
-    memcpy(idbuf, id_start, id_len);
-    idbuf[id_len] = '\0';
-    for (size_t i = 0; i < id_len; i++) {
-        if (!isdigit((unsigned char)idbuf[i])) {
-            reply_json(conn, MHD_HTTP_NOT_FOUND, "{\"error\":\"question not found\"}");
-            return 0;
-        }
-    }
-
-    errno = 0;
-    char *end = NULL;
-    long long id = strtoll(idbuf, &end, 10);
-    if (errno == ERANGE || end == idbuf || *end != '\0' || id <= 0) {
-        reply_json(conn, MHD_HTTP_NOT_FOUND, "{\"error\":\"question not found\"}");
-        return 0;
-    }
-    return id;
-}
-
-/* POST /api/v1/questions/{id}/review：审核待审核题目（仅 teacher）。 */
-static enum MHD_Result handle_question_review(struct MHD_Connection *conn,
-                                              const char *url, const char *body,
-                                              size_t body_len, const AppConfig *cfg,
-                                              const SessionInfo *s, sqlite3 *db) {
-    (void)cfg;
-    (void)body_len;
-    long long id = parse_review_question_id(conn, url);
-    if (id == 0) return MHD_YES;
-
-    if (body == NULL || body[0] == '\0')
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "请求体为空");
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "JSON 解析失败");
-    char *action = json_get_string(root, "action");
-    cJSON_Delete(root);
-    if (action == NULL)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST, "缺少 action 字段");
-    const int approve = (strcmp(action, "approve") == 0);
-    const int reject = (strcmp(action, "reject") == 0);
-    free(action);
-    if (!approve && !reject)
-        return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                           "action 仅支持 approve 或 reject");
-
-    char key[32];
-    snprintf(key, sizeof(key), "%lld", id);
-
-    cJSON *question = kv_to_question(key, db);
-    if (question == NULL)
-        return reply_error(conn, MHD_HTTP_NOT_FOUND, "question not found");
-    cJSON *status_item = cJSON_GetObjectItem(question, "status");
-    const char *status = (status_item && cJSON_IsString(status_item))
-                             ? status_item->valuestring : "";
-    const int is_pending = (strcmp(status, "pending") == 0);
-    cJSON_Delete(question);
-    if (!is_pending)
-        return reply_error(conn, MHD_HTTP_CONFLICT, "题目不在待审核状态");
-
-    char reviewer[32];
-    snprintf(reviewer, sizeof(reviewer), "%d", s->user_id);
-
-    int failed;
-    /* 先写归属/审核人，最后再改 status，压缩“已生效但归属缺失”的中间态窗口。
-     * 注意：多次 kv_set 仍是独立 autocommit，非事务；单线程下无并发竞态，但极端
-     * 磁盘/DB 故障可能部分写入。TODO：为 kv_store 增加事务包装，升级多线程时需加锁。 */
-    if (approve) {
-        failed = kv_set(db, "qdata", key, "teacher_id", reviewer) != 0 ||
-                 kv_set(db, "qdata", key, "reviewed_by", reviewer) != 0 ||
-                 kv_set(db, "qdata", key, "status", "active") != 0;
-    } else {
-        failed = kv_set(db, "qdata", key, "reviewed_by", reviewer) != 0 ||
-                 kv_set(db, "qdata", key, "status", "rejected") != 0;
-    }
-    if (failed)
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "review question failed");
-
-    cJSON *updated = kv_to_question(key, db);
-    if (updated == NULL)
-        return reply_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                           "review question failed");
-    cJSON *resp = cJSON_CreateObject();
-    if (resp == NULL) {
-        cJSON_Delete(updated);
-        return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "{\"error\":\"oom\"}");
-    }
-    cJSON_AddItemToObject(resp, "question", updated);
-    char *json = cJSON_PrintUnformatted(resp);
-    cJSON_Delete(resp);
-    enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, json);
-    cJSON_free(json);
-    return ret;
-}
-
+/* 新旧题目协议共用业务事务，只在 HTTP 边界处理鉴权、JSON 及兼容错误格式。 */
 static enum MHD_Result handle_questions(struct MHD_Connection *conn,
                                         const char *url, const char *method,
                                         const char *body, size_t body_len,
                                         const AppConfig *cfg, sqlite3 *db) {
     const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
-    SessionInfo s_info;
-    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0) {
-        return reply_json(conn, MHD_HTTP_UNAUTHORIZED,
-                          "{\"error\":\"未登录或 token 已过期\"}");
+    SessionInfo user;
+    if (session_lookup(db, extract_bearer_token(auth), &user) != 0)
+        return reply_error(conn, 401, "未登录或 token 已过期");
+    if (current_audit) current_audit->actor = user.user_id;
+    if (access(cfg->db_path, R_OK) != 0) return reply_error(conn, 500, "query questions failed");
+    int legacy = !strncmp(url, "/api/v1/questions", sizeof("/api/v1/questions") - 1);
+    cJSON *input = NULL, *out = cJSON_CreateObject();
+    if (!out) return MHD_NO;
+    const char *code = "INVALID_REQUEST", *error = "请求格式不正确";
+    int status = 400;
+    if (!strcmp(method, "POST") || !strcmp(method, "PUT")) {
+        const char *end = NULL;
+        input = body ? cJSON_ParseWithLengthOpts(body, body_len + 1, &end, 1) : NULL;
+        if (!cJSON_IsObject(input) || end != body + body_len || contains_null_escape(body, body_len))
+            goto done;
     }
-    SessionInfo *s = &s_info;
-
-    /* PUT/DELETE 仅教师/管理员；审核仅教师；POST 新增对任意登录角色开放。 */
-    const int is_review = (strcmp(method, "POST") == 0 &&
-                           strncmp(url, "/api/v1/questions/",
-                                   sizeof("/api/v1/questions/") - 1) == 0 &&
-                           str_ends_with(url, "/review"));
-    if ((strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0) &&
-        strcmp(s->role, "teacher") != 0 && strcmp(s->role, "admin") != 0) {
-        return reply_error(conn, MHD_HTTP_FORBIDDEN,
-                           "仅教师或管理员可执行此操作");
+    status = submissions_handle(db, conn, &user, url, method, input, out, &code, &error);
+    /* 审计兼容：新题创建返回的题目 id 不在 URL 中，从响应体补齐 target_id。 */
+    if (current_audit && !current_audit->target[0] && out) {
+        const cJSON *question = cJSON_GetObjectItem(out, "question");
+        const cJSON *id = question ? cJSON_GetObjectItem(question, "id") : NULL;
+        if (id && cJSON_IsNumber(id))
+            snprintf(current_audit->target, sizeof(current_audit->target), "%d", id->valueint);
     }
-    if (is_review && strcmp(s->role, "teacher") != 0) {
-        return reply_error(conn, MHD_HTTP_FORBIDDEN, "仅教师可执行审核");
+done:
+    cJSON_Delete(input);
+    if (status == 405) {
+        cJSON_Delete(out);
+        struct MHD_Response *resp = MHD_create_response_from_buffer(
+            sizeof("{\"error\":\"method not allowed\"}") - 1,
+            (void *)"{\"error\":\"method not allowed\"}", MHD_RESPMEM_PERSISTENT);
+        if (!resp) return MHD_NO;
+        MHD_add_response_header(resp, "Content-Type", "application/json; charset=utf-8");
+        MHD_add_response_header(resp, "Allow", "GET, POST, PUT, DELETE");
+        enum MHD_Result ret = MHD_queue_response(conn, 405, resp);
+        MHD_destroy_response(resp);
+        return ret;
     }
-
-    if (strcmp(method, "GET") == 0) {
-        /* 读接口不创建空数据库；数据库丢失应是 500，不能伪装成空列表或 404。 */
-        if (access(cfg->db_path, R_OK) != 0) {
-            return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                              "{\"error\":\"query questions failed\"}");
+    if (status >= 400) {
+        cJSON_Delete(out);
+        if (status == 500) {
+            code = "SUBMISSION_STORE_FAILED";
+            error = "题目或投稿存储失败";
         }
-
-        if (strcmp(url, "/api/v1/questions") == 0) {
-            /* 列表：默认只返回 active；pending/rejected 仅教师/管理员可查。 */
-            const char *status_filter =
-                MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "status");
-            const char *want_status = "active";
-            if (status_filter != NULL && strcmp(status_filter, "active") != 0) {
-                if (strcmp(s->role, "teacher") != 0 && strcmp(s->role, "admin") != 0) {
-                    return reply_error(conn, MHD_HTTP_FORBIDDEN,
-                                       "仅教师或管理员可执行此操作");
-                }
-                if (strcmp(status_filter, "pending") == 0) {
-                    want_status = "pending";
-                } else if (strcmp(status_filter, "rejected") == 0) {
-                    want_status = "rejected";
-                } else {
-                    return reply_error(conn, MHD_HTTP_BAD_REQUEST,
-                                       "status 仅支持 active/pending/rejected");
-                }
-            }
-
-            int count;
-            char **keys = kv_list_keys(db, "qdata", &count);
-            if (keys == NULL) {
-                return reply_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
-                                  "{\"error\":\"query questions failed\"}");
-            }
-
-            cJSON *root = cJSON_CreateObject();
-            cJSON *arr  = cJSON_AddArrayToObject(root, "questions");
-            for (int i = 0; i < count; i++) {
-                char *st = kv_get(db, "qdata", keys[i], "status");
-                int match = (st != NULL) ? (strcmp(st, want_status) == 0)
-                                         : (strcmp(want_status, "active") == 0);
-                free(st);
-                if (!match) continue;
-                cJSON *q = kv_to_question(keys[i], db);
-                if (q) cJSON_AddItemToArray(arr, q);
-            }
-            kv_free_str_array(keys);
-
-            char *json = cJSON_PrintUnformatted(root);
-            cJSON_Delete(root);
-            enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, json);
-            cJSON_free(json);
-            return ret;
-        } else {
-            /* 单题查询 */
-            long long id = parse_path_id(conn, url, "/api/v1/questions/",
-                                 "{\"error\":\"question not found\"}");
-            if (id == 0) return MHD_YES;
-
-            char key[32];
-            snprintf(key, sizeof(key), "%lld", id);
-
-            cJSON *question = kv_to_question(key, db);
-            if (question == NULL) {
-                return reply_json(conn, MHD_HTTP_NOT_FOUND,
-                                  "{\"error\":\"question not found\"}");
-            }
-
-            /* 详情可见性：active 对所有登录角色可见；pending/rejected
-             * 仅 teacher/admin 或提交人本人可见，否则按 404 处理（不泄露存在性）。 */
-            char *status = kv_get(db, "qdata", key, "status");
-            int is_active = (status == NULL || strcmp(status, "active") == 0);
-            int is_staff = (strcmp(s->role, "teacher") == 0 ||
-                            strcmp(s->role, "admin") == 0);
-            int is_owner = 0;
-            if (!is_active && !is_staff) {
-                char *submitted = kv_get(db, "qdata", key, "submitted_by");
-                if (submitted != NULL) {
-                    is_owner = (atoi(submitted) == s->user_id);
-                    free(submitted);
-                }
-            }
-            free(status);
-            if (!is_active && !is_staff && !is_owner) {
-                cJSON_Delete(question);
-                return reply_json(conn, MHD_HTTP_NOT_FOUND,
-                                  "{\"error\":\"question not found\"}");
-            }
-
-            cJSON *root = cJSON_CreateObject();
-            cJSON_AddItemToObject(root, "question", question);
-            char *json = cJSON_PrintUnformatted(root);
-            cJSON_Delete(root);
-            enum MHD_Result ret = reply_json(conn, MHD_HTTP_OK, json);
-            cJSON_free(json);
-            return ret;
+        if (legacy) return reply_error(conn, status, error);
+        out = cJSON_CreateObject();
+        if (!out || !cJSON_AddStringToObject(out, "error", error) ||
+            !cJSON_AddStringToObject(out, "code", code)) {
+            cJSON_Delete(out);
+            return MHD_NO;
         }
     }
-
-    if (strcmp(method, "POST") == 0 &&
-        strcmp(url, "/api/v1/questions") == 0) {
-        return handle_question_create(conn, body, body_len, cfg, s, db);
-    }
-
-    if (is_review) {
-        return handle_question_review(conn, url, body, body_len, cfg, s, db);
-    }
-
-    if (strcmp(method, "PUT") == 0 &&
-        strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_question_update(conn, url, body, body_len, cfg, db);
-    }
-
-    if (strcmp(method, "DELETE") == 0 &&
-        strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_question_delete(conn, url, cfg, db);
-    }
-
-    /* 其余方法 → 405 */
-    struct MHD_Response *resp = MHD_create_response_from_buffer(
-        sizeof("{\"error\":\"method not allowed\"}") - 1,
-        (void *)"{\"error\":\"method not allowed\"}", MHD_RESPMEM_PERSISTENT);
-    if (resp == NULL) return MHD_NO;
-    MHD_add_response_header(resp, "Content-Type", "application/json; charset=utf-8");
-    MHD_add_response_header(resp, "Allow", "GET, POST, PUT, DELETE");
-    enum MHD_Result ret = MHD_queue_response(conn, MHD_HTTP_METHOD_NOT_ALLOWED, resp);
-    MHD_destroy_response(resp);
+    char *json = cJSON_PrintUnformatted(out);
+    cJSON_Delete(out);
+    if (!json) return MHD_NO;
+    enum MHD_Result ret = reply_json(conn, status, json);
+    cJSON_free(json);
     return ret;
 }
-
 
 /* ── 试卷接口（F03）：读、创建、元数据写、状态切换 ── */
 
@@ -2104,6 +1110,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                 "未登录或 token 已过期");
     }
     SessionInfo *s = &s_info;
+    if (current_audit) current_audit->actor = s_info.user_id;
 
     /* 集合路径：/api/v1/exams */
     if (strcmp(url, "/api/v1/exams") == 0) {
@@ -2175,6 +1182,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
             if (err != EXAMS_OK)
                 return reply_exam_error(conn, exams_http_status(err), exams_code_of(err),
                                         "创建试卷失败");
+            if (current_audit) snprintf(current_audit->target, sizeof(current_audit->target), "%d", id);
             return respond_exam_detail(conn, id, cfg, MHD_HTTP_CREATED, db);
         }
         return reply_exam_not_allowed(conn, "GET, POST");
@@ -2204,7 +1212,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
                                         "exam not found");
             memcpy(id_buf, id_start, id_len);
             id_buf[id_len] = '\0';
-            if (parse_leading_id(id_buf, &exam_id) != 0 || exam_id <= 0)
+            if (parse_leading_id(id_buf, &exam_id) != 0 || exam_id <= 0 || exam_id > INT_MAX)
                 return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND",
                                         "exam not found");
             if (q[10] == '\0') {
@@ -2213,7 +1221,7 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
             }
             const char *qid_start = q + 11; /* 跳过 "/questions/" */
             long long qid = 0;
-            if (parse_leading_id(qid_start, &qid) != 0 || qid <= 0)
+            if (parse_leading_id(qid_start, &qid) != 0 || qid <= 0 || qid > INT_MAX)
                 return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND",
                                         "exam not found");
             return handle_exam_question_item(conn, (int)exam_id, (int)qid, method,
@@ -2222,6 +1230,8 @@ static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url
         long long exam_id_plain = parse_path_id(conn, url, "/api/v1/exams/",
                                                 "{\"error\":\"exam not found\",\"code\":\"EXAM_NOT_FOUND\"}");
         if (exam_id_plain == 0) return MHD_YES;
+        if (exam_id_plain > INT_MAX)
+            return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXAM_NOT_FOUND", "exam not found");
         return handle_exam_item(conn, (int)exam_id_plain, method, body, body_len, cfg, s, db);
     }
 
@@ -2298,7 +1308,7 @@ static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char 
     cJSON_free(json); return result;
 }
 
-static int chat_contains_null_escape(const char *body, size_t length) {
+static int contains_null_escape(const char *body, size_t length) {
     for (size_t i = 0; i + 1 < length; i++) {
         if (body[i] != '\\') continue;
         if (i + 5 < length && memcmp(body + i + 1, "u0000", 5) == 0) return 1;
@@ -2343,17 +1353,24 @@ static int chat_fields_valid(cJSON *root) {
     return conversation == NULL || (cJSON_IsString(conversation) && chat_uuid_valid(conversation->valuestring));
 }
 
-static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
+enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
-                                    size_t body_len, const AppConfig *cfg, sqlite3 *db) {
+                                    size_t body_len, const AppConfig *cfg, sqlite3 *db, ChatProxyRequest *out) {
+    memset(out, 0, sizeof(*out));
+    /* HTTP 守护进程异步路径绕过 dispatch_audited，需在此建立聊天审计上下文，
+     * 使 401/403 等拒绝经 reply_json 落库 ai/submit 事件。 */
+    RouteAudit chat_audit = {.db = db, .module = "ai", .method = method};
+    if (!current_audit) current_audit = &chat_audit;
     const char *authorization = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
     SessionInfo s_info;
     if (session_lookup(db, extract_bearer_token(authorization), &s_info) != 0)
         return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
     SessionInfo *session = &s_info;
+    if (current_audit) current_audit->actor = s_info.user_id;
     const int submit = strcmp(url, "/api/v1/chat") == 0;
     if ((submit && strcmp(method, "POST") != 0) ||
         (!submit && strcmp(method, "GET") != 0 && strcmp(method, "DELETE") != 0)) {
+        if (current_audit == &chat_audit) current_audit = NULL;
         return chat_method_error(conn, submit ? "POST" : "GET, DELETE");
     }
     char path[96] = "/internal/v1/jobs";
@@ -2377,16 +1394,19 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         const char *parse_end = NULL;
         cJSON *input = body != NULL ? cJSON_ParseWithLengthOpts(body, body_len + 1, &parse_end, 1) : NULL;
         if (!chat_fields_valid(input) || parse_end != body + body_len ||
-            chat_contains_null_escape(body, body_len)) {
+            contains_null_escape(body, body_len)) {
             cJSON_Delete(input);
             return chat_error(conn, 400, "INVALID_REQUEST", "请求字段或格式不正确");
         }
         int question_id = cJSON_GetObjectItemCaseSensitive(input, "question_id")->valueint;
-        char key[32]; snprintf(key, sizeof(key), "%d", question_id);
         if (db == NULL || access(cfg->db_path, R_OK) != 0) {
             cJSON_Delete(input); return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
         }
-        cJSON *source = kv_to_question(key, db);
+        cJSON *source = NULL;
+        if (question_read(db, question_id, &source, NULL, NULL) == 500) {
+            cJSON_Delete(input);
+            return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
+        }
         cJSON *status = source != NULL ? cJSON_GetObjectItemCaseSensitive(source, "status") : NULL;
         if (source == NULL || (cJSON_IsString(status) && strcmp(status->valuestring, "active") != 0)) {
             cJSON_Delete(source); cJSON_Delete(input);
@@ -2428,6 +1448,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
                     snprintf(retry,sizeof(retry),"%lld",(long long)(86400-((current+28800)%86400)));
                     MHD_add_response_header(response,"Content-Type","application/json; charset=utf-8");
                     MHD_add_response_header(response,"Cache-Control","no-store"); MHD_add_response_header(response,"Retry-After",retry);
+                    record_response(429, NULL);
                     enum MHD_Result ret=MHD_queue_response(conn,429,response); MHD_destroy_response(response); return ret;
                 }
                 cJSON_Delete(access);
@@ -2452,24 +1473,50 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
         if (!chat_uuid_valid(job_id)) return chat_error(conn, 404, "JOB_NOT_FOUND", "任务不存在或已过期");
         snprintf(path, sizeof(path), "/internal/v1/jobs/%s", job_id);
     }
-    char *response = NULL;
-    int http_status = ai_service_request(cfg, method, path, session->user_id, payload, &response);
-    if (payload) OPENSSL_cleanse(payload,strlen(payload));
-    cJSON_free(payload);
-    /* 仅明确未接收的响应释放；超时/损坏响应不能证明未执行，保守计次。 */
-    if (execution.charge_id && response) {
-        cJSON *answer=cJSON_Parse(response);
-        cJSON *code=cJSON_GetObjectItemCaseSensitive(answer,"code");
-        int rejected=http_status==400 || http_status==404 || http_status==409 || http_status==413 || http_status==415 ||
-            (http_status==503 && cJSON_IsString(code) && !strcmp(code->valuestring,"AI_BUSY"));
-        if (rejected && teacher_api_refund(db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
-        cJSON_Delete(answer);
-    }
+    out->ready = 1;
+    out->payload = payload;
+    out->user_id = session->user_id;
+    out->charge_id = execution.charge_id;
+    snprintf(out->method, sizeof(out->method), "%s", method);
+    snprintf(out->path, sizeof(out->path), "%s", path);
     teacher_api_clear(&execution);
-    if (response == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
-    enum MHD_Result ret = reply_json(conn, (unsigned int)http_status, response);
+    /* 异步执行器经 proxy_response 直接回包，不经 reply_json；在此归还审计上下文。 */
+    if (current_audit == &chat_audit) current_audit = NULL;
+    return MHD_YES;
+}
+
+int route_chat_rejected(int status, const char *response) {
+    if (!response) return 0;
+    cJSON *answer = cJSON_Parse(response);
+    cJSON *code = cJSON_GetObjectItemCaseSensitive(answer, "code");
+    int rejected = status == 400 || status == 404 || status == 409 ||
+        status == 413 || status == 415 || (status == 503 &&
+        cJSON_IsString(code) && !strcmp(code->valuestring, "AI_BUSY"));
+    cJSON_Delete(answer);
+    return rejected;
+}
+
+/* Synchronous entry point retained for direct dispatch callers. The HTTP
+ * daemon routes chat through the asynchronous executor. */
+static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
+    const char *method, const char *body, size_t body_len,
+    const AppConfig *cfg, sqlite3 *db) {
+    ChatProxyRequest request;
+    enum MHD_Result result = route_chat_prepare(conn, url, method, body, body_len,
+                                                cfg, db, &request);
+    if (!request.ready) return result;
+    char *response = NULL;
+    int status = ai_service_request(cfg, request.method, request.path,
+                                    request.user_id, request.payload, &response);
+    if (request.payload) OPENSSL_cleanse(request.payload, strlen(request.payload));
+    cJSON_free(request.payload);
+    if (request.charge_id && route_chat_rejected(status, response) &&
+        teacher_api_refund(db, request.charge_id))
+        fprintf(stderr, "[teacher-api] refund failed\n");
+    if (!response) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+    result = reply_json(conn, (unsigned int)status, response);
     free(response);
-    return ret;
+    return result;
 }
 
 /* ── 静态文件服务 ── */
@@ -2536,6 +1583,45 @@ static enum MHD_Result serve_static(struct MHD_Connection *conn, const char *url
 
 /* ── 路由分发入口 ── */
 
+typedef enum MHD_Result (*RouteHandler)(struct MHD_Connection *, const char *, const char *,
+                                        const char *, size_t, const AppConfig *, sqlite3 *);
+
+static enum MHD_Result dispatch_audited(RouteHandler handler, struct MHD_Connection *conn,
+                                        const char *url, const char *method, const char *body,
+                                        size_t len, const AppConfig *cfg, sqlite3 *db) {
+    RouteAudit event = {.db = db, .method = method};
+    if (handler == handle_chat) {
+        event.module = "ai";
+        current_audit = &event;
+    } else if (!strcmp(method, "POST") || !strcmp(method, "PUT") ||
+               !strcmp(method, "PATCH") || !strcmp(method, "DELETE")) {
+        int question = handler == handle_questions;
+        event.module = question ? "questions" : "exams";
+        const char *suffix = url + (question ? strlen("/api/v1/questions") : strlen("/api/v1/exams"));
+        if (*suffix == '/' && isdigit((unsigned char)suffix[1])) {
+            char *end = NULL;
+            errno = 0;
+            long long id = strtoll(suffix + 1, &end, 10);
+            if (!errno && id > 0 && (!*end || *end == '/'))
+                snprintf(event.target, sizeof(event.target), "%lld", id);
+        }
+        if (question && str_ends_with(suffix, "/review")) event.action = "review";
+        else if (!question && strstr(suffix, "/questions"))
+            event.action = !strcmp(method, "POST") ? "append_question" :
+                           !strcmp(method, "DELETE") ? "remove_question" : "set_questions";
+        else if (!question && strstr(suffix, "/export")) event.action = "export_policy";
+        else if (!strcmp(method, "POST")) event.action = "create";
+        else if (!strcmp(method, "DELETE")) event.action = "delete";
+        else if (!strcmp(method, "PATCH")) event.action = "status";
+        else event.action = "update";
+        current_audit = &event;
+    }
+    enum MHD_Result result = handler(conn, url, method, body, len, cfg, db);
+    /* 405 等自定义响应未经过 reply_json。 */
+    if (current_audit) record_response(result == MHD_NO ? 500 : 405, NULL);
+    return result;
+}
+
 enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
                                const char *method, const char *body,
                                size_t body_len, const AppConfig *cfg,
@@ -2550,23 +1636,11 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
         return handle_health(conn, cfg, db);
     }
 
-    /* POST /api/v1/auth/login */
-    if (strcmp(method, "POST") == 0 &&
-        strcmp(url, "/api/v1/auth/login") == 0) {
-        return handle_login(conn, body, body_len, cfg, db);
-    }
-
-    /* POST /api/v1/auth/register */
-    if (strcmp(method, "POST") == 0 &&
-        strcmp(url, "/api/v1/auth/register") == 0) {
-        return handle_register(conn, body, body_len, cfg, db);
-    }
-
-    /* POST /api/v1/admin/users：管理员创建账号（teacher/admin/student） */
-    if (strcmp(method, "POST") == 0 &&
-        strcmp(url, "/api/v1/admin/users") == 0) {
-        return handle_admin_create_user(conn, body, body_len, cfg, db);
-    }
+    if (!strcmp(url, "/api/v1/auth/login") || !strcmp(url, "/api/v1/auth/register") ||
+        !strcmp(url, "/api/v1/me/profile") || !strcmp(url, "/api/v1/me/password") ||
+        !strcmp(url, "/api/v1/admin/users") || !strcmp(url, "/api/v1/admin/audit-logs") ||
+        !strncmp(url, "/api/v1/admin/users/", sizeof("/api/v1/admin/users/") - 1))
+        return account_route(conn, url + sizeof("/api/v1") - 1, method, body, body_len, db);
 
     /* POST /api/v1/auth/logout */
     if (strcmp(method, "POST") == 0 &&
@@ -2584,20 +1658,24 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     if (strcmp(url, "/api/v1/ai/access") == 0) return handle_ai_access(conn, method, cfg, db);
 
     /* 题目接口：GET 列表/详情只读（非 active 详情按提交人/教师收口）；POST 新增开放给所有登录角色（学生进待审核）；PUT/DELETE 仅 teacher/admin；审核仅 teacher。 */
-    if (strcmp(url, "/api/v1/questions") == 0 ||
+    if (!strcmp(url, "/api/v1/submission-teachers") ||
+        !strcmp(url, "/api/v1/teacher/submission-policy") ||
+        !strcmp(url, "/api/v1/submissions") ||
+        !strncmp(url, "/api/v1/submissions/", sizeof("/api/v1/submissions/") - 1) ||
+        strcmp(url, "/api/v1/questions") == 0 ||
         strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
-        return handle_questions(conn, url, method, body, body_len, cfg, db);
+        return dispatch_audited(handle_questions, conn, url, method, body, body_len, cfg, db);
     }
 
     if (strcmp(url, "/api/v1/chat") == 0 ||
         strncmp(url, "/api/v1/chat/", sizeof("/api/v1/chat/") - 1) == 0) {
-        return handle_chat(conn, url, method, body, body_len, cfg, db);
+        return dispatch_audited(handle_chat, conn, url, method, body, body_len, cfg, db);
     }
 
     /* 试卷接口：读、创建、元数据写、状态切换（F03） */
     if (strcmp(url, "/api/v1/exams") == 0 ||
         strncmp(url, "/api/v1/exams/", sizeof("/api/v1/exams/") - 1) == 0) {
-        return handle_exams(conn, url, method, body, body_len, cfg, db);
+        return dispatch_audited(handle_exams, conn, url, method, body, body_len, cfg, db);
     }
 
     /* 其他 /api/ 路径 → 404 */

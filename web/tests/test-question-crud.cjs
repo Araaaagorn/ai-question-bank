@@ -53,9 +53,28 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   } catch (e) {
     check('A2 真实 404 抛出且 status=404', e.status === 404, 'status=' + e.status);
   }
+  try {
+    await globalThis.__API.questionDetail(1);
+    check('A2b 已删除的入库题不可回退到同号演示题', false);
+  } catch (e) {
+    check('A2b 已删除的入库题不可回退到同号演示题', e.status === 404);
+  }
+  let targetUrl;
+  globalThis.fetch = async (url) => {
+    targetUrl = url;
+    return { ok: true, json: async () => ({ question: { id: 1, version: 4 } }) };
+  };
+  const detail = await globalThis.__API.questionDetail(1, { includeVersion: true });
+  check('A2c 主动读取编辑版本', targetUrl === '/api/v1/questions/1?include_version=1' && detail.question.version === 4);
 
   /* A3: 网络不可达 → 回退 mock（teacher 创建成功） */
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  try {
+    await globalThis.__API.updateQuestion(1, { content: '新内容', version: 4 });
+    check('A2d 带版本写入断网无演示回退', false);
+  } catch (e) {
+    check('A2d 带版本写入断网无演示回退', e.networkError);
+  }
   eval(webJs('api.js') + ';globalThis.__API = API;');
   globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
   const created = await globalThis.__API.createQuestion({
@@ -114,7 +133,8 @@ async function partB() {
         contains: (c) => classes.has(c)
       },
       isHidden: () => classes.has('hidden'),
-      appendChild: (child) => { el.children.push(child); return child; }
+      appendChild: (child) => { el.children.push(child); return child; },
+      addEventListener: (type, fn) => { el['on' + type] = fn; }
     };
     /* 真实 DOM 中 innerHTML 赋值会替换子节点；stub 至少要模拟 '' 清空 */
     let _innerHTML = '';
@@ -125,7 +145,7 @@ async function partB() {
     return el;
   }
   globalThis.document = {
-    readyState: 'loading',
+    readyState: 'complete',
     getElementById: (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); },
     querySelectorAll: () => [],
     createElement: () => makeEl('dyn'),
@@ -208,6 +228,31 @@ async function partB() {
   await tick(); await tick();
   check('B3f 编辑模式加载详情', questionDetailCalls.includes('1') && el('qfContent').value === '题干A');
   check('B3g 选项渲染进容器', el('qOptionsContainer').children.length === 2, 'children=' + el('qOptionsContainer').children.length);
+
+  const updates = [];
+  API.updateQuestion = async (id, body) => {
+    updates.push({ id, body });
+    throw Object.assign(new Error('冲突'), { status: 409 });
+  };
+  await el('questionSaveBtn').onclick();
+  check('B3h 旧响应无 version 时保持兼容', !('version' in updates[0].body));
+  let resolveOld;
+  API.questionDetail = () => new Promise((resolve) => { resolveOld = resolve; });
+  globalThis.__QF.show('1');
+  check('B3i 读取版本前禁止保存', el('questionSaveBtn').disabled);
+  API.questionDetail = async (id, opts) => {
+    check('B3j 编辑器主动请求版本', opts.includeVersion);
+    return { question: { id: Number(id), version: 4, content: '新版', type: 'short_answer', answer: 'A' } };
+  };
+  globalThis.__QF.show('2');
+  await tick();
+  resolveOld({ question: { id: 1, version: 1, content: '旧版' } });
+  await tick();
+  check('B3k 先前迟到的响应不覆盖当前表单', el('qfContent').value === '新版');
+  el('qfContent').value = '教师编辑';
+  await el('questionSaveBtn').onclick();
+  check('B3l 保存携带原版本且 409 保留草稿', updates.length === 2 && updates[1].id === '2' &&
+    updates[1].body.version === 4 && el('qfContent').value === '教师编辑' && el('questionFormError').textContent.includes('已更新'));
 
   /* B4: 路由集成 —— route() 单点隐藏 */
   currentUser = { id: 2, role: 'teacher' };

@@ -20,6 +20,9 @@
  * T1-A：不再持有全局共享连接——业务函数一律通过参数接收每请求
  * 独占连接（db_acquire/db_release 借还，见 db_pool.h）。 */
 typedef struct {
+    int ai_proxy_concurrency; /* AI_PROXY_CONCURRENCY: 1..256, default 32 */
+    int ai_proxy_queue_limit; /* AI_PROXY_QUEUE_LIMIT: 0..4096, default 64 */
+    int ai_proxy_workers; /* AI_PROXY_WORKERS: 1..32, default 2, finalization */
     int port;                /* HTTP 监听端口（PORT） */
     const char *db_path;     /* SQLite 数据库路径（DATABASE_PATH）；
                               * 保留供启动期与 handle_chat 的 access() 检查使用 */

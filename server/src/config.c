@@ -194,5 +194,8 @@ AppConfig config_load(void) {
         }
     }
 
+    cfg.ai_proxy_concurrency = env_int_range("AI_PROXY_CONCURRENCY", 32, 1, 256);
+    cfg.ai_proxy_queue_limit = env_int_range("AI_PROXY_QUEUE_LIMIT", 64, 0, 4096);
+    cfg.ai_proxy_workers = env_int_range("AI_PROXY_WORKERS", 2, 1, 32);
     return cfg;
 }

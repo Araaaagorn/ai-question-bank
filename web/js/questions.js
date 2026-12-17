@@ -55,19 +55,21 @@ const QuestionsPage = (() => {
       /* id 会被拼进 onclick 属性，只接受正整数，杜绝属性注入 */
       const safeId = parseInt(q.id, 10);
       if (!isFinite(safeId) || safeId <= 0) return '';
-      const adminButtons = isTeacherOrAdmin()
+      const actions = isTeacherOrAdmin()
         ? `<div class="q-card-actions">
             <button class="btn btn-sm btn-secondary" onclick="event.stopPropagation();QuestionsPage.edit(${safeId})">编辑</button>
             <button class="btn btn-sm btn-danger" onclick="event.stopPropagation();QuestionsPage.remove(${safeId})">删除</button>
           </div>`
-        : '';
+        : `<div class="q-card-actions">
+            <a class="btn btn-sm btn-secondary" href="#question-submit/${safeId}" onclick="event.stopPropagation()">建议修改</a>
+          </div>`;
       return `<div class="q-card" onclick="navigate('#chat/${safeId}')">
         <div class="q-card-title">${escapeHtml(q.content)}</div>
         <div class="q-card-meta">
           <span class="q-tag">${escapeHtml(typeLabel)}</span>
           ${tags}
         </div>
-        ${adminButtons}
+        ${actions}
       </div>`;
     }).join('');
     list.innerHTML = html + items;

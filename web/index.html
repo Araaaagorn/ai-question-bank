@@ -13,9 +13,13 @@
       <span class="navbar-brand">AI+题库</span>
       <span class="navbar-user" id="userInfo"></span>
       <button class="btn btn-sm" id="examsNavBtn" onclick="app.openExams()">试卷</button>
-      <button class="btn btn-sm hidden" id="questionSubmitNavBtn" onclick="app.openQuestionSubmit()">投稿</button>
-      <button class="btn btn-sm hidden" id="reviewNavBtn" onclick="app.openReview()">审核</button>
+      <a class="btn btn-sm btn-secondary hidden" id="questionSubmitNavBtn" href="#question-submit">投稿</a>
+      <a class="btn btn-sm btn-secondary hidden" id="mySubmissionsNavBtn" href="#submissions">我的投稿</a>
+      <a class="btn btn-sm btn-secondary hidden" id="reviewNavBtn" href="#review">审核</a>
       <button class="btn btn-sm hidden" id="teacherApiNavBtn" onclick="app.openTeacherApi()">AI 配置</button>
+      <a class="btn btn-sm hidden" id="adminUsersNavBtn" href="#admin-users">用户管理</a>
+      <a class="btn btn-sm hidden" id="auditLogsNavBtn" href="#audit-logs">审计日志</a>
+      <a class="btn btn-sm" id="profileNavBtn" href="#profile">个人中心</a>
       <button class="btn btn-sm" id="logoutBtn" onclick="app.logout()">退出</button>
     </div>
   </header>
@@ -78,6 +82,181 @@
     </div>
   </div>
 
+  <!-- ====== 个人中心与管理员页面 ====== -->
+  <div id="page-accounts" class="page hidden">
+    <div class="container">
+      <div class="chat-header">
+        <a class="btn btn-sm btn-secondary" href="#questions">← 返回题目</a>
+        <h2 id="accountTitle"></h2>
+      </div>
+      <div class="error-box hidden" id="accountError" role="alert">
+        <span id="accountErrorText"></span>
+        <button type="button" class="btn btn-sm btn-secondary" id="accountRetry" onclick="AccountsPage.retry()">重试</button>
+      </div>
+      <section class="hidden" id="profilePanel">
+        <form class="account-card" id="profileForm" onsubmit="AccountsPage.saveName(event)">
+          <h3>账号资料</h3>
+          <p id="profileSummary"></p>
+          <div class="form-group">
+            <label for="profileName">显示名（1–50 个字符）</label>
+            <input id="profileName" type="text" autocomplete="nickname" required />
+          </div>
+          <button type="submit" class="btn btn-primary">保存显示名</button>
+          <p id="nameMsg" role="status"></p>
+        </form>
+        <form class="account-card" id="passwordForm" onsubmit="AccountsPage.changePassword(event)">
+          <h3>修改密码</h3>
+          <p>新密码至少 8 位，须含字母和数字。修改后所有设备都需重新登录。</p>
+          <div class="form-group">
+            <label for="oldPassword">当前密码</label>
+            <input id="oldPassword" type="password" autocomplete="current-password" required />
+          </div>
+          <div class="account-row">
+            <div class="form-group">
+              <label for="newPassword">新密码</label>
+              <input id="newPassword" type="password" autocomplete="new-password" required />
+            </div>
+            <div class="form-group">
+              <label for="passwordConfirm">确认新密码</label>
+              <input id="passwordConfirm" type="password" autocomplete="new-password" required />
+            </div>
+            <button type="submit" class="btn btn-primary">修改密码</button>
+          </div>
+          <p id="passwordMsg" role="status"></p>
+        </form>
+      </section>
+      <section class="hidden" id="usersPanel">
+        <details class="account-card" id="createUserPanel">
+          <summary>新建用户</summary>
+          <form id="createUserForm" onsubmit="AccountsPage.createUser(event)">
+            <div class="account-row">
+              <div class="form-group">
+                <label for="createUsername">账号</label>
+                <input id="createUsername" type="text" autocomplete="off" required />
+              </div>
+              <div class="form-group">
+                <label for="createName">显示名（可选）</label>
+                <input id="createName" type="text" autocomplete="off" />
+              </div>
+              <div class="form-group">
+                <label for="createRole">角色</label>
+                <select id="createRole">
+                  <option value="student">学生</option><option value="teacher">教师</option><option value="admin">管理员</option>
+                </select>
+              </div>
+            </div>
+            <div class="account-row">
+              <div class="form-group">
+                <label for="createPassword">初始密码</label>
+                <input id="createPassword" type="password" autocomplete="new-password" placeholder="至少 8 位，含字母和数字" required />
+              </div>
+              <div class="form-group">
+                <label for="createConfirm">确认密码</label>
+                <input id="createConfirm" type="password" autocomplete="new-password" required />
+              </div>
+              <button type="submit" class="btn btn-primary">创建账号</button>
+            </div>
+            <p id="createMsg" role="status"></p>
+          </form>
+        </details>
+        <form class="account-card account-row" id="usersFilter" onsubmit="AccountsPage.search(event)">
+          <div class="form-group">
+            <label for="userKeyword">账号或显示名</label>
+            <input id="userKeyword" type="search" />
+          </div>
+          <div class="form-group">
+            <label for="userRole">角色</label>
+            <select id="userRole">
+              <option value="">全部</option><option value="student">学生</option><option value="teacher">教师</option><option value="admin">管理员</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="userStatus">账号状态</label>
+            <select id="userStatus">
+              <option value="">全部</option><option value="active">已启用</option><option value="disabled">已禁用</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary">查询</button>
+        </form>
+      </section>
+      <form class="account-card hidden" id="auditFilter" onsubmit="AccountsPage.search(event)">
+        <div class="account-row">
+          <div class="form-group">
+            <label for="auditActor">操作人 ID</label>
+            <input id="auditActor" type="number" min="1" />
+          </div>
+          <div class="form-group">
+            <label for="auditModule">模块</label>
+            <select id="auditModule">
+              <option value="">全部</option>
+              <option value="auth">认证</option><option value="users">用户</option>
+              <option value="questions">题目</option><option value="exams">试卷</option>
+              <option value="ai">AI 调用</option><option value="teacher_api">教师 API</option>
+              <option value="ai_access">AI 授权</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="auditAction">操作（精确匹配）</label>
+            <input id="auditAction" type="search" />
+          </div>
+        </div>
+        <div class="account-row">
+          <div class="form-group">
+            <label for="auditFrom">开始时间（本地）</label>
+            <input id="auditFrom" type="datetime-local" step="1" />
+          </div>
+          <div class="form-group">
+            <label for="auditTo">结束时间（本地，含）</label>
+            <input id="auditTo" type="datetime-local" step="1" />
+          </div>
+          <button type="submit" class="btn btn-primary">查询</button>
+        </div>
+      </form>
+      <div id="accountLoading" class="loading hidden" role="status">加载中…</div>
+      <section id="accountResults" class="account-card hidden">
+        <div id="accountTable" tabindex="0"></div>
+        <div class="account-row">
+          <span id="accountTotal" role="status"></span>
+          <button type="button" id="accountPrev" class="btn btn-sm btn-secondary" onclick="AccountsPage.turn(-1)">上一页</button>
+          <button type="button" id="accountNext" class="btn btn-sm btn-secondary" onclick="AccountsPage.turn(1)">下一页</button>
+        </div>
+      </section>
+    </div>
+    <dialog id="userDialog" class="account-card" aria-labelledby="userDialogTitle">
+      <div class="account-row">
+        <h3 id="userDialogTitle">用户详情</h3>
+        <button type="button" class="btn btn-sm btn-secondary" onclick="AccountsPage.closeDetail()">关闭</button>
+      </div>
+      <p id="userSummary"></p>
+      <p id="detailMsg" role="status"></p>
+      <p id="selfHint" class="hidden">请在个人中心修改自己的资料和密码。</p>
+      <div id="userOps" class="hidden">
+        <p>更改角色、禁用账号或重置密码会立即结束该用户的所有会话。</p>
+        <div class="account-row">
+          <div class="form-group">
+            <label for="detailRole">角色</label>
+            <select id="detailRole">
+              <option value="student">学生</option><option value="teacher">教师</option><option value="admin">管理员</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-primary" onclick="AccountsPage.changeRole()">修改角色</button>
+          <button type="button" class="btn" id="toggleUser" onclick="AccountsPage.toggleUser()"></button>
+        </div>
+        <form class="account-row" id="resetForm" onsubmit="AccountsPage.resetPassword(event)">
+          <div class="form-group">
+            <label for="resetPassword">新密码</label>
+            <input type="password" id="resetPassword" autocomplete="new-password" placeholder="至少 8 位，含字母和数字" required />
+          </div>
+          <div class="form-group">
+            <label for="resetConfirm">确认新密码</label>
+            <input type="password" id="resetConfirm" autocomplete="new-password" required />
+          </div>
+          <button type="submit" class="btn btn-primary">重置密码</button>
+        </form>
+      </div>
+    </dialog>
+  </div>
+
   <!-- ====== 题目列表页 ====== -->
   <div id="page-questions" class="page hidden">
     <div class="container">
@@ -132,13 +311,22 @@
     </div>
   </div>
 
-  <!-- ====== 学生投稿页 ====== -->
+  <!-- ====== 新题、修改建议、驳回重提与修改后通过共用一套表单 ====== -->
   <div id="page-question-submit" class="page hidden">
     <div class="container">
-      <h2>投稿新题目</h2>
-      <div id="questionSubmitMsg" class="form-hint is-ok hidden"></div>
-      <div id="questionSubmitError" class="error-box hidden"></div>
-      <form id="questionSubmitForm" onsubmit="return false">
+      <div class="submission-header">
+        <h2 id="questionSubmitTitle">投稿新题目</h2>
+        <a href="#questions">返回题库</a>
+      </div>
+      <div id="questionSubmitMsg" role="status" class="question-detail hidden"></div>
+      <div id="questionSubmitError" role="alert" class="error-box hidden"></div>
+      <form id="questionSubmitForm" class="question-detail hidden" onsubmit="return false">
+        <div class="form-group" id="qsTeacherGroup">
+          <label for="qsTeacher">目标教师</label>
+          <select id="qsTeacher"></select>
+          <p class="submission-hint">想要修改已有题目？请在<a href="#questions">题库</a>中选择「建议修改」。</p>
+        </div>
+        <div id="qsContext" class="submission-context hidden"></div>
         <div class="form-group">
           <label for="qsContent">题干</label>
           <textarea id="qsContent" rows="4" required></textarea>
@@ -155,7 +343,7 @@
         </div>
         <div class="form-group">
           <label for="qsAnswer">答案</label>
-          <input type="text" id="qsAnswer" placeholder="选择题填选项 label（如 A），简答题填文本" required />
+          <textarea id="qsAnswer" rows="2" placeholder="选择题填选项标号（如 A），简答题填文本" required></textarea>
         </div>
         <div class="form-group">
           <label for="qsAnalysis">解析</label>
@@ -165,29 +353,58 @@
           <label for="qsKnowledge">知识点（用逗号分隔）</label>
           <input type="text" id="qsKnowledge" placeholder="例如：一元一次方程, 等式性质" />
         </div>
+        <div class="form-group hidden" id="qsCommentGroup">
+          <label for="qsComment">审核意见</label>
+          <textarea id="qsComment" rows="2" placeholder="可以向学生说明修改内容"></textarea>
+        </div>
         <div class="form-actions">
           <button type="button" class="btn btn-primary" id="questionSubmitBtn">提 交</button>
-          <button type="button" class="btn btn-secondary" id="questionSubmitCancelBtn">返回题库</button>
+          <button type="button" class="btn btn-secondary" id="questionSubmitCancelBtn">取消</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- ====== 教师审核队列页（teacher 可审；admin 只读） ====== -->
+  <!-- ====== 本人投稿与审核队列（教师可审，管理员只读） ====== -->
   <div id="page-review" class="page hidden">
     <div class="container">
-      <h2>审核学生提交</h2>
-      <div class="q-manage-bar">
+      <div class="submission-header">
+        <h2 id="reviewTitle">审核学生投稿</h2>
+        <a id="reviewBack" href="#questions">返回题库</a>
+      </div>
+      <details class="question-detail hidden" id="reviewPolicy">
+        <summary>我的投稿设置</summary>
+        <p class="submission-hint">仅影响投给你的新题及对你名下题目的建议。公共队列始终需要人工审核。</p>
+        <fieldset id="reviewPolicyFields" disabled>
+          <label><input id="reviewAllow" type="checkbox" /> 接受学生投稿</label>
+          <label><input id="reviewRequire" type="checkbox" /> 通过教师审核后才发布</label>
+          <button class="btn btn-sm btn-primary" onclick="ReviewPage.savePolicy()">保存设置</button>
+        </fieldset>
+        <p class="submission-hint">取消教师审核后，符合条件的投稿将自动发布。等待内容复核的投稿不会自动入库。</p>
+        <p class="form-hint" id="reviewPolicyMsg" role="status"></p>
+      </details>
+      <div class="q-manage-bar" id="reviewFilters">
+        <button class="btn btn-sm btn-secondary" id="reviewTabAll" onclick="ReviewPage.switchStatus('')">全部</button>
         <button class="btn btn-sm btn-secondary active" id="reviewTabPending" onclick="ReviewPage.switchStatus('pending')">待审核</button>
+        <button class="btn btn-sm btn-secondary" id="reviewTabApproved" onclick="ReviewPage.switchStatus('approved')">已通过</button>
         <button class="btn btn-sm btn-secondary" id="reviewTabRejected" onclick="ReviewPage.switchStatus('rejected')">已驳回</button>
+        <form class="submission-filter" id="reviewStudentFilter" onsubmit="ReviewPage.filterStudent();return false">
+          <input id="reviewStudent" aria-label="学生编号" placeholder="学生编号" type="number" min="1" step="1" />
+          <button class="btn btn-sm btn-secondary">筛选</button>
+        </form>
       </div>
       <div id="reviewLoading" class="loading">加载中...</div>
-      <div id="reviewError" class="error-box hidden">
+      <div id="reviewError" class="error-box hidden" role="alert">
         <span id="reviewErrorText"></span>
-        <button class="btn btn-sm btn-secondary" onclick="ReviewPage.load()">重试</button>
+        <button class="btn btn-sm btn-secondary" onclick="ReviewPage.load()">重新加载</button>
       </div>
-      <p id="reviewMsg" class="form-hint is-ok hidden"></p>
+      <p id="reviewMsg" class="form-hint is-ok hidden" role="status"></p>
       <div id="reviewList" class="questions-list"></div>
+      <div id="reviewPager" class="submission-pager hidden">
+        <button class="btn btn-sm btn-secondary" id="reviewPrev" onclick="ReviewPage.move(-1)">上一页</button>
+        <span id="reviewCount"></span>
+        <button class="btn btn-sm btn-secondary" id="reviewNext" onclick="ReviewPage.move(1)">下一页</button>
+      </div>
     </div>
   </div>
 
@@ -396,6 +613,7 @@
   <script src="/js/exams.js"></script>
   <script src="/js/exam-form.js"></script>
   <script src="/js/teacher-api.js"></script>
+  <script src="/js/accounts.js"></script>
   <script src="/js/chat.js"></script>
   <script src="/js/app.js"></script>
 </body>

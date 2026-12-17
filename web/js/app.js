@@ -25,6 +25,8 @@ function route() {
   /* 投稿页与审核页同理 */
   $('page-question-submit').classList.add('hidden');
   $('page-review').classList.add('hidden');
+  /* 切换页面时清空账号表单、审计结果和弹窗。 */
+  if (typeof AccountsPage !== 'undefined') AccountsPage.hide();
   if (hash === '#register') {
     RegisterPage.show();
     return;
@@ -49,12 +51,33 @@ function route() {
   $('userInfo').textContent = user ? (user.name || user.username) : '';
   /* 「AI 配置」入口只对教师显示：该接口对 student/admin 一律 403 */
   $('teacherApiNavBtn').classList.toggle('hidden', !(user && user.role === 'teacher'));
-  /* 「投稿」对登录用户开放（student 提交进待审队列，teacher/admin 直接生效）；
-   * 「审核」队列对 teacher/admin 可查（POST /review 仅 teacher，admin 只读） */
+  /* 教师与管理员保留直接建题入口。只有教师可以处理投稿。 */
   $('questionSubmitNavBtn').classList.toggle('hidden', !user);
+  $('questionSubmitNavBtn').textContent = user && user.role === 'student' ? '投稿' : '建题';
+  $('questionSubmitNavBtn').href = user?.role === 'student' ? '#question-submit' : '#question-form/new';
+  $('mySubmissionsNavBtn').classList.toggle('hidden', user?.role !== 'student');
   $('reviewNavBtn').classList.toggle('hidden', !(user && (user.role === 'teacher' || user.role === 'admin')));
+  const admin = user && user.role === 'admin';
+  $('adminUsersNavBtn').classList.toggle('hidden', !admin);
+  $('auditLogsNavBtn').classList.toggle('hidden', !admin);
 
-  if (hash === '#questions') {
+  const submissionRoute = /^#(question-submit|submissions|review)(?:\/([1-9]\d*))?$/.exec(hash);
+  if (submissionRoute) {
+    const [, page, rawId] = submissionRoute;
+    const id = rawId ? Number(rawId) : null;
+    if (rawId && !Number.isSafeInteger(id)) return navigate('#questions');
+    if (page === 'question-submit') {
+      if (user?.role === 'student') QuestionSubmitPage.show({ targetId: id });
+      else navigate('#question-form/new');
+    } else {
+      ReviewPage.show({ mine: page === 'submissions', id });
+    }
+    return;
+  }
+
+  if (hash === '#profile' || hash === '#admin-users' || hash === '#audit-logs') {
+    AccountsPage.show(hash);
+  } else if (hash === '#questions') {
     QuestionsPage.show();
   } else if (hash.startsWith('#chat/')) {
     const id = hash.split('/')[1];
@@ -62,10 +85,6 @@ function route() {
   } else if (hash.startsWith('#question-form/')) {
     const id = hash.split('/').slice(1).join('/');
     QuestionFormPage.show(id);
-  } else if (hash === '#question-submit') {
-    QuestionSubmitPage.show();
-  } else if (hash === '#review') {
-    ReviewPage.show();
   } else if (hash === '#exams') {
     ExamsPage.show();
   } else if (hash.startsWith('#exam-form/')) {
@@ -94,6 +113,11 @@ window.app = {
     API.logout().catch((err) => {
       console.warn('[APP] 登出请求失败：', err);
     });
+    window.app.endSession();
+  },
+
+  /* 改密或会话失效时无需再提交登出请求。 */
+  endSession() {
     API.clearAuth();
     /* 切换用户必须清空会话映射，避免复用上一个用户的 conversation_id */
     ChatPage.resetConversations();
@@ -119,15 +143,6 @@ window.app = {
   /* ── 试卷 ── */
   openExams() {
     navigate('#exams');
-  },
-
-  /* ── 投稿与审核 ── */
-  openQuestionSubmit() {
-    navigate('#question-submit');
-  },
-
-  openReview() {
-    navigate('#review');
   },
 
   reloadExams() {
