@@ -420,6 +420,10 @@ void export_buffer_free(ExportBuffer *buffer) {
  * 该题渲染占位，不报错。渲染只读存储，不触发推理。
  */
 
+/* 前置声明：AI 解答读取（§8.1）复用下方「未找到 vs 存储错误」区分逻辑。 */
+static int export_read_value(sqlite3 *db, const char *namespace, const char *key,
+                             const char *value_name, char **out);
+
 /* 返回 0=取得（*out 为 answer 文本，调用方 free）；1=缺失或值损坏（安全默认）；
  * -1=存储读取失败（调用方映射 EXPORT_STORE_FAILED，不得 fail-open）。 */
 static int export_ai_answer(sqlite3 *db, int question_id, char **out) {
