@@ -31,6 +31,7 @@
 #include "submissions.h"
 #include "exams.h"
 #include "export.h"
+#include "export_job.h"
 #include "routes.h"
 
 #include "audit.h"
@@ -1100,6 +1101,354 @@ static enum MHD_Result handle_exports(struct MHD_Connection *conn, const char *u
     return ret;
 }
 
+/* ── E2 批量异步导出作业（/api/v1/exports，docs/export.md §9）── */
+
+static enum MHD_Result respond_export_job(struct MHD_Connection *conn, unsigned int status,
+                                          cJSON *job /* 所有权移交 */) {
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL || cJSON_AddItemToObject(root, "export_job", job) == 0) {
+        cJSON_Delete(root);
+        cJSON_Delete(job);
+        return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "EXPORT_STORE_FAILED", "构造导出作业响应失败");
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == NULL) {
+        return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                "EXPORT_STORE_FAILED", "构造导出作业响应失败");
+    }
+    enum MHD_Result ret = reply_json(conn, status, json);
+    cJSON_free(json);
+    return ret;
+}
+
+static enum MHD_Result reply_export_job_error(struct MHD_Connection *conn,
+                                              ExportJobError err) {
+    switch (err) {
+        case EXPORT_JOB_NOT_FOUND:
+            return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                                    "导出作业不存在或已过期");
+        case EXPORT_JOB_EXAM_NOT_FOUND:
+            return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_NOT_FOUND",
+                                    "exam not found");
+        case EXPORT_JOB_FORBIDDEN:
+            return reply_exam_error(conn, MHD_HTTP_FORBIDDEN, "EXPORT_FORBIDDEN",
+                                    "该试卷不允许导出");
+        case EXPORT_JOB_ITEM_NOT_READY:
+            return reply_exam_error(conn, MHD_HTTP_CONFLICT, "EXPORT_ITEM_NOT_READY",
+                                    "该卷尚未导出成功");
+        case EXPORT_JOB_INVALID_REQUEST:
+            return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                    "导出作业请求参数非法");
+        default:
+            return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                    "EXPORT_STORE_FAILED", "导出作业存储失败");
+    }
+}
+
+static enum MHD_Result handle_export_job_create(struct MHD_Connection *conn,
+                                                const char *body, size_t body_len,
+                                                const AppConfig *cfg,
+                                                const SessionInfo *s, sqlite3 *db) {
+    (void)body_len; /* body 由框架保证 NUL 结尾，按字符串解析。 */
+    if (body == NULL || body[0] == '\0') {
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                "请求体为空");
+    }
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                "JSON 解析失败");
+    }
+
+    /* 字段白名单：exam_ids / format / options / answers / analysis / ai（契约 §9.2）。 */
+    static const char *allowed[] = { "exam_ids", "format", "options", "answers",
+                                     "analysis", "ai" };
+    for (cJSON *item = root->child; item != NULL; item = item->next) {
+        int known = 0;
+        for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
+            if (item->string != NULL && strcmp(item->string, allowed[i]) == 0) {
+                known = 1;
+                break;
+            }
+        }
+        if (!known) {
+            cJSON_Delete(root);
+            return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                    "请求体仅允许 exam_ids/format/options/answers/analysis/ai");
+        }
+    }
+
+    const cJSON *ids = cJSON_GetObjectItem(root, "exam_ids");
+    const cJSON *format = cJSON_GetObjectItem(root, "format");
+    if (!cJSON_IsArray(ids) || !cJSON_IsString(format)) {
+        cJSON_Delete(root);
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                "exam_ids 必须为数组，format 必须为字符串");
+    }
+
+    /* 去重 + 升序排序，去重后 1..20 卷（契约 §9.2）。 */
+    int raw_count = cJSON_GetArraySize(ids);
+    int exam_ids[EXPORT_JOB_MAX_ITEMS];
+    int count = 0;
+    for (int i = 0; i < raw_count; i++) {
+        const cJSON *id = cJSON_GetArrayItem(ids, i);
+        if (!cJSON_IsNumber(id) || id->valueint <= 0 ||
+            (double)id->valueint != id->valuedouble) {
+            cJSON_Delete(root);
+            return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                    "exam_ids 必须为正整数");
+        }
+        int value = id->valueint;
+        int dup = 0;
+        for (int j = 0; j < count; j++) {
+            if (exam_ids[j] == value) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (count >= EXPORT_JOB_MAX_ITEMS) {
+            cJSON_Delete(root);
+            return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                    "exam_ids 去重后最多 20 个");
+        }
+        exam_ids[count++] = value;
+    }
+    if (count < 1) {
+        cJSON_Delete(root);
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                "exam_ids 不能为空");
+    }
+    for (int i = 1; i < count; i++) {
+        int key = exam_ids[i];
+        int j = i - 1;
+        while (j >= 0 && exam_ids[j] > key) {
+            exam_ids[j + 1] = exam_ids[j];
+            j--;
+        }
+        exam_ids[j + 1] = key;
+    }
+
+    const char *format_text = (format->valuestring != NULL) ? format->valuestring : "";
+    if (!export_format_supported(format_text)) {
+        cJSON_Delete(root);
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_UNSUPPORTED_FORMAT",
+                                "仅支持 pdf / markdown / latex / docx");
+    }
+
+    /* 选项字段：可选布尔，缺省值与 §3.1 查询参数一致（1/1/1/0）。 */
+    static const char *bool_fields[] = { "options", "answers", "analysis", "ai" };
+    static const int bool_defaults[] = { 1, 1, 1, 0 };
+    int values[4];
+    for (int i = 0; i < 4; i++) {
+        const cJSON *flag = cJSON_GetObjectItem(root, bool_fields[i]);
+        if (flag == NULL) {
+            values[i] = bool_defaults[i];
+            continue;
+        }
+        if (!cJSON_IsBool(flag)) {
+            cJSON_Delete(root);
+            return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_INVALID_REQUEST",
+                                    "options/answers/analysis/ai 必须为布尔值");
+        }
+        values[i] = cJSON_IsTrue(flag) ? 1 : 0;
+    }
+
+    /* 过渡期（契约 §8.2）：E1 未接入前 ai=1 直接 400，与单卷行为一致。 */
+    if (values[3] && !export_ai_available()) {
+        cJSON_Delete(root);
+        return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST, "EXPORT_OPTION_UNSUPPORTED",
+                                "AI 解答尚未接入，暂不支持 ai=1");
+    }
+
+    ExportOptions options = { values[0], values[1], values[2], values[3] };
+    char base_dir[512];
+    export_job_base_dir(cfg->db_path, base_dir, sizeof base_dir);
+
+    cJSON *job = NULL;
+    ExportJobError err = export_job_create(db, s->user_id, s->role, exam_ids, count,
+                                           format_text, &options, base_dir, &job);
+    cJSON_Delete(root);
+    if (err != EXPORT_JOB_OK) return reply_export_job_error(conn, err);
+    return respond_export_job(conn, MHD_HTTP_CREATED, job);
+}
+
+static enum MHD_Result handle_export_jobs(struct MHD_Connection *conn, const char *url,
+                                          const char *method, const char *body,
+                                          size_t body_len, const AppConfig *cfg,
+                                          sqlite3 *db) {
+    (void)body_len; /* body 按字符串解析，长度不参与校验。 */
+    const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
+    SessionInfo s_info;
+    if (session_lookup(db, extract_bearer_token(auth), &s_info) != 0) {
+        return reply_exam_error(conn, MHD_HTTP_UNAUTHORIZED, "UNAUTHORIZED",
+                                "未登录或 token 已过期");
+    }
+    SessionInfo *s = &s_info;
+    if (current_audit) current_audit->actor = s_info.user_id;
+
+    char path[256];
+    size_t path_len = 0;
+    while (url[path_len] != '\0' && url[path_len] != '?') path_len++;
+    if (path_len >= sizeof path) {
+        return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                                "导出作业不存在或已过期");
+    }
+    memcpy(path, url, path_len);
+    path[path_len] = '\0';
+
+    char base_dir[512];
+    export_job_base_dir(cfg->db_path, base_dir, sizeof base_dir);
+
+    /* 集合路径：POST /api/v1/exports 创建批量导出作业。 */
+    if (strcmp(path, "/api/v1/exports") == 0) {
+        if (strcmp(method, "POST") != 0) {
+            return reply_exam_not_allowed(conn, "POST");
+        }
+        return handle_export_job_create(conn, body, body_len, cfg, s, db);
+    }
+
+    const char prefix[] = "/api/v1/exports/";
+    if (strncmp(path, prefix, sizeof prefix - 1) != 0) {
+        return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                                "导出作业不存在或已过期");
+    }
+    const char *rest = path + sizeof prefix - 1;
+    size_t id_len = 0;
+    while (rest[id_len] != '\0' && rest[id_len] != '/') id_len++;
+    /* job_id 固定 32 位十六进制（不泄露存在性，兼防路径注入）。 */
+    if (id_len != EXPORT_JOB_ID_LEN) {
+        return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                                "导出作业不存在或已过期");
+    }
+    char job_id[EXPORT_JOB_ID_LEN + 1];
+    memcpy(job_id, rest, EXPORT_JOB_ID_LEN);
+    job_id[EXPORT_JOB_ID_LEN] = '\0';
+    if (!export_job_id_valid(job_id)) {
+        return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                                "导出作业不存在或已过期");
+    }
+    rest += EXPORT_JOB_ID_LEN;
+
+    /* 进度查询：GET /api/v1/exports/{job_id}（轮询即推进）。 */
+    if (*rest == '\0') {
+        if (strcmp(method, "GET") != 0) {
+            return reply_exam_not_allowed(conn, "GET");
+        }
+        cJSON *job = NULL;
+        ExportJobError err =
+            export_job_get(db, s->user_id, s->role, job_id, base_dir, &job);
+        if (err != EXPORT_JOB_OK) return reply_export_job_error(conn, err);
+        return respond_export_job(conn, MHD_HTTP_OK, job);
+    }
+
+    /* 失败卷重试：POST /api/v1/exports/{job_id}/retry。 */
+    if (strcmp(rest, "/retry") == 0) {
+        if (strcmp(method, "POST") != 0) {
+            return reply_exam_not_allowed(conn, "POST");
+        }
+        int select_ids[EXPORT_JOB_MAX_ITEMS];
+        int select_count = 0;
+        if (body != NULL && body[0] != '\0') {
+            cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
+            if (root == NULL || !cJSON_IsObject(root)) {
+                cJSON_Delete(root);
+                return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
+                                        "EXPORT_INVALID_REQUEST", "JSON 解析失败");
+            }
+            static const char *retry_allowed[] = { "exam_ids" };
+            for (cJSON *item = root->child; item != NULL; item = item->next) {
+                if (item->string == NULL ||
+                    strcmp(item->string, retry_allowed[0]) != 0) {
+                    cJSON_Delete(root);
+                    return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
+                                            "EXPORT_INVALID_REQUEST",
+                                            "请求体仅允许 exam_ids");
+                }
+            }
+            const cJSON *ids = cJSON_GetObjectItem(root, "exam_ids");
+            if (!cJSON_IsArray(ids)) {
+                cJSON_Delete(root);
+                return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
+                                        "EXPORT_INVALID_REQUEST", "exam_ids 必须为数组");
+            }
+            int n = cJSON_GetArraySize(ids);
+            for (int i = 0; i < n; i++) {
+                const cJSON *id = cJSON_GetArrayItem(ids, i);
+                if (!cJSON_IsNumber(id) || id->valueint <= 0 ||
+                    (double)id->valueint != id->valuedouble ||
+                    select_count >= EXPORT_JOB_MAX_ITEMS) {
+                    cJSON_Delete(root);
+                    return reply_exam_error(conn, MHD_HTTP_BAD_REQUEST,
+                                            "EXPORT_INVALID_REQUEST",
+                                            "exam_ids 必须为正整数且不超过 20 个");
+                }
+                select_ids[select_count++] = id->valueint;
+            }
+            cJSON_Delete(root);
+        }
+        cJSON *job = NULL;
+        ExportJobError err =
+            export_job_retry(db, s->user_id, s->role, job_id,
+                             select_count > 0 ? select_ids : NULL, select_count,
+                             base_dir, &job);
+        if (err != EXPORT_JOB_OK) return reply_export_job_error(conn, err);
+        return respond_export_job(conn, MHD_HTTP_OK, job);
+    }
+
+    /* 单卷下载：GET /api/v1/exports/{job_id}/files/{exam_id}（下载时卷级复核）。 */
+    if (strncmp(rest, "/files/", 7) == 0 && rest[7] != '\0' &&
+        strchr(rest + 7, '/') == NULL) {
+        if (strcmp(method, "GET") != 0) {
+            return reply_exam_not_allowed(conn, "GET");
+        }
+        const char *exam_text = rest + 7;
+        errno = 0;
+        char *end = NULL;
+        long long parsed = strtoll(exam_text, &end, 10);
+        if (errno == ERANGE || *end != '\0' || parsed <= 0 || parsed > INT_MAX) {
+            return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_NOT_FOUND",
+                                    "exam not found");
+        }
+        int exam_id = (int)parsed;
+
+        ExportBuffer buffer = { NULL, 0 };
+        char format[24];
+        ExportJobError err = export_job_download(db, s->user_id, s->role, job_id,
+                                                 exam_id, base_dir, &buffer, format,
+                                                 sizeof format);
+        if (err != EXPORT_JOB_OK) return reply_export_job_error(conn, err);
+
+        const char *extension = export_format_extension(format);
+        const char *content_type = export_format_content_type(format);
+        char *disposition = NULL;
+        cJSON *exam = NULL;
+        if (exams_get(db, exam_id, &exam) == EXAMS_OK) {
+            disposition = export_disposition(exam, exam_id, extension);
+            cJSON_Delete(exam);
+        }
+        if (disposition == NULL) {
+            disposition = export_asprintf("attachment; filename=\"exam-%d.%s\"", exam_id,
+                                          extension != NULL ? extension : "bin");
+        }
+        if (disposition == NULL || content_type == NULL) {
+            free(disposition);
+            export_buffer_free(&buffer);
+            return reply_exam_error(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                                    "EXPORT_STORE_FAILED", "构造文件响应失败");
+        }
+        enum MHD_Result ret = reply_export_file(conn, &buffer, content_type, disposition);
+        free(disposition);
+        return ret;
+    }
+
+    return reply_exam_error(conn, MHD_HTTP_NOT_FOUND, "EXPORT_JOB_NOT_FOUND",
+                            "导出作业不存在或已过期");
+}
+
 static enum MHD_Result handle_exams(struct MHD_Connection *conn, const char *url,
                                     const char *method, const char *body,
                                     size_t body_len, const AppConfig *cfg, sqlite3 *db) {
@@ -1596,8 +1945,10 @@ static enum MHD_Result dispatch_audited(RouteHandler handler, struct MHD_Connect
     } else if (!strcmp(method, "POST") || !strcmp(method, "PUT") ||
                !strcmp(method, "PATCH") || !strcmp(method, "DELETE")) {
         int question = handler == handle_questions;
-        event.module = question ? "questions" : "exams";
-        const char *suffix = url + (question ? strlen("/api/v1/questions") : strlen("/api/v1/exams"));
+        int exports = handler == handle_export_jobs;
+        event.module = exports ? "exports" : (question ? "questions" : "exams");
+        const char *suffix = url + strlen(exports ? "/api/v1/exports"
+                                     : (question ? "/api/v1/questions" : "/api/v1/exams"));
         if (*suffix == '/' && isdigit((unsigned char)suffix[1])) {
             char *end = NULL;
             errno = 0;
@@ -1606,7 +1957,8 @@ static enum MHD_Result dispatch_audited(RouteHandler handler, struct MHD_Connect
                 snprintf(event.target, sizeof(event.target), "%lld", id);
         }
         if (question && str_ends_with(suffix, "/review")) event.action = "review";
-        else if (!question && strstr(suffix, "/questions"))
+        else if (exports && str_ends_with(suffix, "/retry")) event.action = "retry";
+        else if (!question && !exports && strstr(suffix, "/questions"))
             event.action = !strcmp(method, "POST") ? "append_question" :
                            !strcmp(method, "DELETE") ? "remove_question" : "set_questions";
         else if (!question && strstr(suffix, "/export")) event.action = "export_policy";
@@ -1676,6 +2028,12 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     if (strcmp(url, "/api/v1/exams") == 0 ||
         strncmp(url, "/api/v1/exams/", sizeof("/api/v1/exams/") - 1) == 0) {
         return dispatch_audited(handle_exams, conn, url, method, body, body_len, cfg, db);
+    }
+
+    /* E2 批量异步导出作业（docs/export.md §9）：创建 / 进度 / 重试 / 下载 */
+    if (strcmp(url, "/api/v1/exports") == 0 ||
+        strncmp(url, "/api/v1/exports/", sizeof("/api/v1/exports/") - 1) == 0) {
+        return dispatch_audited(handle_export_jobs, conn, url, method, body, body_len, cfg, db);
     }
 
     /* 其他 /api/ 路径 → 404 */
