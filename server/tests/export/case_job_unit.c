@@ -452,7 +452,11 @@ int main(void) {
         fprintf(stderr, "无法打开内存数据库\n");
         return 1;
     }
-    ASSERT(kv_init(db) == 0, "kv_init");
+    if (kv_init(db) != 0) {
+        fprintf(stderr, "kv_init 失败\n");
+        sqlite3_close(db);
+        return 1;
+    }
 
     char template_dir[] = "/tmp/aqb_export_job_XXXXXX";
     char *dir = mkdtemp(template_dir);
