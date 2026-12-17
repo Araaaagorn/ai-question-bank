@@ -468,6 +468,8 @@ int export_job_create(sqlite3 *db, int user_id, const char *role,
             break;
         }
         cJSON_AddItemToArray(items, item);
+        /* exam_id 是 item 的身份字段，创建时一次性写入；item_update 只维护可变状态。 */
+        ok = (cJSON_AddNumberToObject(item, "exam_id", (double)exam_ids[i]) != NULL);
         const char *status = "pending";
         const char *code = "";
         if (v == VERDICT_NOT_FOUND) {
@@ -477,8 +479,9 @@ int export_job_create(sqlite3 *db, int user_id, const char *role,
             code = "EXPORT_FORBIDDEN";
         }
         item_update(item, status, 0, NULL, 0, code);
-        /* item_update 内部已写全部状态字段，这里只做存在性复核（OOM 兜底）。 */
-        ok = (cJSON_GetObjectItem(item, "status") != NULL &&
+        /* 存在性复核（OOM 兜底）：身份字段 + item_update 写入的全部状态字段。 */
+        ok = ok && (cJSON_GetObjectItem(item, "exam_id") != NULL &&
+              cJSON_GetObjectItem(item, "status") != NULL &&
               cJSON_GetObjectItem(item, "claimed_at") != NULL &&
               cJSON_GetObjectItem(item, "filename") != NULL &&
               cJSON_GetObjectItem(item, "bytes") != NULL &&
