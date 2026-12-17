@@ -171,9 +171,11 @@ async function partB() {
   el('examExportFormat').value = 'pdf';
   el('examExportOptions').checked = true;
   el('examExportAnswers').checked = false;
+  el('examExportAI').checked = true; /* E1：AI 解答开关（批次 3） */
   await VP.export();
   check('B3a 导出调用 API.exportExam(1, pdf)', exportCall && exportCall.id === 1 && exportCall.format === 'pdf', JSON.stringify(exportCall));
   check('B3b 开关传参正确（answers=false）', exportCall.opts.answers === false, JSON.stringify(exportCall.opts));
+  check('B3b2 AI 解答开关传参（ai=true）', exportCall.opts.ai === true, JSON.stringify(exportCall.opts));
   check('B3c 触发浏览器下载', downloads.length === 1, 'downloads=' + downloads.length);
   check('B3d 成功提示含文件名', /exam-1\.pdf/.test(el('examExportMsg').textContent) || /exam-1\.md/.test(el('examExportMsg').textContent), el('examExportMsg').textContent);
 

@@ -619,6 +619,7 @@ const API = (() => {
       const isOwner = isExamOwner(exam);
       const withAnswers = opts.answers && (isOwner || policy.allow_answers);
       const withAnalysis = opts.analysis && (isOwner || policy.allow_answers);
+      const withAI = opts.ai && (isOwner || policy.allow_answers); /* E1：AI 解答同策略（§8.2） */
       const lines = ['# ' + (exam.name || '试卷'), ''];
       (exam.questions || []).forEach((entry, i) => {
         const q = MOCK_QUESTIONS.filter((item) => item.id === entry.question_id)[0] || {};
@@ -628,6 +629,7 @@ const API = (() => {
         }
         if (withAnswers) lines.push('   答案：' + (q.answer || ''));
         if (withAnalysis) lines.push('   解析：' + (q.analysis || ''));
+        if (withAI) lines.push('   AI 解答：（暂无已授权的 AI 解答）'); /* 演示数据无授权副本，占位对齐 §8.1 */
       });
       const text = (format === 'pdf' || format === 'docx')
         ? '【离线演示占位内容，真实文件由服务端渲染】\n\n' + lines.join('\n')
@@ -678,6 +680,147 @@ const API = (() => {
       return {
         export_policy: next,
         capabilities: { formats: Object.keys(EXPORT_FORMATS), ai_answer: true }
+      };
+    });
+  }
+
+  /* ── 批量导出作业的离线演示（契约 §9；「轮询即推进」按每次 GET 推进一步） ── */
+
+  const MOCK_EXPORT_JOBS = {}; /* job_id → 内部作业状态（items 含全部字段） */
+  let mockJobSeq = 1;
+
+  function jobPublicStatus(job) {
+    const terminal = job.items.every((it) =>
+      it.status === 'succeeded' || it.status === 'failed' || it.status === 'not_found');
+    const started = job.items.some((it) => it.status !== 'pending');
+    return terminal ? 'completed' : (started ? 'processing' : 'pending');
+  }
+
+  function jobView(job) {
+    return {
+      job_id: job.job_id,
+      status: jobPublicStatus(job),
+      format: job.format,
+      options: Object.assign({}, job.options),
+      created_at: job.created_at,
+      expires_at: job.expires_at,
+      items: job.items.map((it) => ({
+        exam_id: it.exam_id, status: it.status, claimed_at: it.claimed_at,
+        filename: it.filename, bytes: it.bytes, code: it.code
+      }))
+    };
+  }
+
+  function mockCreateExportJob(payload) {
+    return delay(300).then(() => {
+      const p = payload || {};
+      if (!Array.isArray(p.exam_ids) || p.exam_ids.length < 1 || p.exam_ids.length > 20) {
+        throw examError(400, 'EXPORT_INVALID_REQUEST', 'exam_ids 必须为 1–20 个');
+      }
+      for (const id of p.exam_ids) {
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          throw examError(400, 'EXPORT_INVALID_REQUEST', 'exam_ids 必须为正整数');
+        }
+      }
+      if (!EXPORT_FORMATS[p.format]) {
+        throw examError(400, 'EXPORT_UNSUPPORTED_FORMAT', '不支持的导出格式');
+      }
+      for (const k of ['options', 'answers', 'analysis', 'ai']) {
+        if (p[k] !== undefined && typeof p[k] !== 'boolean') {
+          throw examError(400, 'EXPORT_INVALID_REQUEST', '选项字段必须为布尔值');
+        }
+      }
+      /* 逐卷判定（§9.2）：不可见 → not_found；非归属方被策略禁止 → failed。 */
+      const seen = {};
+      const items = [];
+      for (const id of p.exam_ids) {
+        if (seen[id]) continue;
+        seen[id] = true;
+        const exam = findExam(id);
+        const item = { exam_id: id, status: 'pending', claimed_at: 0, filename: '', bytes: 0, code: '' };
+        if (!exam || (currentRole() === 'student' && exam.status !== 'active')) {
+          item.status = 'not_found';
+        } else {
+          const policy = exportPolicyOf(exam);
+          if (!isExamOwner(exam) && !policy.allow_export) {
+            item.status = 'failed';
+            item.code = 'EXPORT_FORBIDDEN';
+          }
+        }
+        items.push(item);
+      }
+      const jobId = 'job-' + (mockJobSeq++) + '-' + Date.now().toString(16);
+      const job = {
+        job_id: jobId,
+        created_by: getUser() ? getUser().id : 0,
+        format: p.format,
+        options: {
+          options: p.options !== false,
+          answers: p.answers !== false,
+          analysis: p.analysis !== false,
+          ai: p.ai === true
+        },
+        created_at: Math.floor(Date.now() / 1000),
+        expires_at: Math.floor(Date.now() / 1000) + 24 * 3600,
+        items
+      };
+      MOCK_EXPORT_JOBS[jobId] = job;
+      return { export_job: jobView(job) };
+    });
+  }
+
+  function mockGetExportJob(jobId) {
+    return delay(200).then(() => {
+      const job = MOCK_EXPORT_JOBS[jobId];
+      if (!job) throw examError(404, 'EXPORT_JOB_NOT_FOUND', '导出作业不存在或已过期');
+      /* 轮询即推进（§9.3 演示）：每次 GET 认领一个 pending 卷渲染为 succeeded。 */
+      const item = job.items.filter((it) => it.status === 'pending')[0];
+      if (item) {
+        const exam = findExam(item.exam_id);
+        const ext = EXPORT_FORMATS[job.format] || 'bin';
+        const text = (job.format === 'pdf' || job.format === 'docx')
+          ? '【离线演示占位内容，真实文件由服务端渲染】\n' + (exam ? exam.name : '试卷')
+          : '# ' + (exam ? exam.name : '试卷');
+        item.status = 'succeeded';
+        item.claimed_at = Math.floor(Date.now() / 1000);
+        item.filename = 'exam-' + item.exam_id + '.' + ext;
+        item.bytes = text.length;
+        item.blobText = text;
+      }
+      return { export_job: jobView(job) };
+    });
+  }
+
+  function mockRetryExportJob(jobId, examIds) {
+    return delay(250).then(() => {
+      const job = MOCK_EXPORT_JOBS[jobId];
+      if (!job) throw examError(404, 'EXPORT_JOB_NOT_FOUND', '导出作业不存在或已过期');
+      const subset = Array.isArray(examIds) && examIds.length > 0 ? examIds : null;
+      job.items.forEach((it) => {
+        if (it.status !== 'failed') return;
+        if (subset && !subset.includes(it.exam_id)) return;
+        it.status = 'pending';
+        it.claimed_at = 0;
+        it.filename = '';
+        it.bytes = 0;
+        it.code = '';
+      });
+      return { export_job: jobView(job) };
+    });
+  }
+
+  function mockDownloadExportJobFile(jobId, examId) {
+    return delay(200).then(() => {
+      const job = MOCK_EXPORT_JOBS[jobId];
+      if (!job) throw examError(404, 'EXPORT_JOB_NOT_FOUND', '导出作业不存在或已过期');
+      const item = job.items.filter((it) => it.exam_id === parseInt(examId, 10))[0];
+      if (!item) throw examError(404, 'EXPORT_NOT_FOUND', '该卷不在作业中');
+      if (item.status !== 'succeeded') {
+        throw examError(409, 'EXPORT_ITEM_NOT_READY', '该卷尚未生成完成');
+      }
+      return {
+        blob: new Blob([item.blobText || '（离线演示）'], { type: 'text/plain' }),
+        filename: item.filename || ('exam-' + examId + '.bin')
       };
     });
   }
@@ -1154,14 +1297,15 @@ const API = (() => {
 
     /** 导出试卷 GET /exams/{id}/export/{format}，返回 {blob, filename} 供前端下载。
      *  走独立 fetch（非 request()）：响应是文件而非 JSON；携带 token。
-     *  opts: { options, answers, analysis }（false 关闭，默认全开；ai 恒 0） */
+     *  opts: { options, answers, analysis, ai }（false 关闭，默认开前三项、ai 默认关；
+     *  E1 已接入：ai=1 渲染 qdata 授权副本，按题缺失输出占位，docs/export.md §3.1/§8.2） */
     exportExam(id, format, opts) {
       const o = opts || {};
       const enabled = (v) => v === false ? '0' : '1';
       const query = 'options=' + enabled(o.options) +
         '&answers=' + enabled(o.answers) +
         '&analysis=' + enabled(o.analysis) +
-        '&ai=0'; /* AI 解答数据源未接入，恒不支持（docs/export.md §3.1） */
+        '&ai=' + (o.ai === true ? '1' : '0');
       const url = BASE + '/exams/' + id + '/export/' + encodeURIComponent(format) + '?' + query;
       return withOfflineFallback(
         async () => {
@@ -1185,7 +1329,8 @@ const API = (() => {
         () => mockExportExam(id, format, {
           options: o.options !== false,
           answers: o.answers !== false,
-          analysis: o.analysis !== false
+          analysis: o.analysis !== false,
+          ai: o.ai === true
         })
       );
     },
@@ -1203,6 +1348,58 @@ const API = (() => {
       return withOfflineFallback(
         () => request('PUT', '/exams/' + id + '/export-policy', payload),
         () => mockUpdateExportPolicy(id, payload)
+      );
+    },
+
+    /** 创建批量导出作业 POST /exports（契约 §9.2），返回 {export_job}。 */
+    createExportJob(payload) {
+      return withOfflineFallback(
+        () => request('POST', '/exports', payload),
+        () => mockCreateExportJob(payload)
+      );
+    },
+
+    /** 查询作业进度 GET /exports/{job_id}（轮询即推进，§9.3）。 */
+    getExportJob(jobId) {
+      return withOfflineFallback(
+        () => request('GET', '/exports/' + encodeURIComponent(jobId)),
+        () => mockGetExportJob(jobId)
+      );
+    },
+
+    /** 失败卷重试 POST /exports/{job_id}/retry；examIds 为空数组/null 时重试全部失败卷。 */
+    retryExportJob(jobId, examIds) {
+      const body = Array.isArray(examIds) && examIds.length > 0 ? { exam_ids: examIds } : undefined;
+      return withOfflineFallback(
+        () => request('POST', '/exports/' + encodeURIComponent(jobId) + '/retry', body),
+        () => mockRetryExportJob(jobId, examIds)
+      );
+    },
+
+    /** 下载某卷文件 GET /exports/{job_id}/files/{exam_id}，返回 {blob, filename}。
+     *  与单卷导出同样走独立 fetch：响应是文件而非 JSON；携带 token。 */
+    downloadExportJobFile(jobId, examId) {
+      return withOfflineFallback(
+        async () => {
+          const headers = {};
+          const token = getToken();
+          if (token) headers['Authorization'] = 'Bearer ' + token;
+          const res = await fetch(BASE + '/exports/' + encodeURIComponent(jobId) +
+            '/files/' + encodeURIComponent(examId), { headers });
+          if (!res.ok) {
+            let data = {};
+            try { data = await res.json(); } catch (e) { /* 非 JSON 错误体 */ }
+            const err = new Error(data.error || ('下载失败 (' + res.status + ')'));
+            err.status = res.status;
+            err.code = data.code;
+            throw err;
+          }
+          const blob = await res.blob();
+          const filename = parseExportFilename(res.headers.get('Content-Disposition')) ||
+            ('exam-' + examId + '.bin');
+          return { blob, filename };
+        },
+        () => mockDownloadExportJobFile(jobId, examId)
       );
     },
 
