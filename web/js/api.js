@@ -988,12 +988,48 @@ const API = (() => {
       );
     },
 
-    /** 获取题目详情 GET /questions/{id} */
-    questionDetail(id) {
-      return withFallback(
-        () => request('GET', '/questions/' + id),
-        () => mockQuestionDetail(id)
-      );
+    /* 投稿及审核必须使用同一在线数据源。网络异常不能伪造成功或回退到同号演示题。 */
+    submissionTeachers() {
+      return request('GET', '/submission-teachers');
+    },
+    submissionPolicy() {
+      return request('GET', '/teacher/submission-policy');
+    },
+    setSubmissionPolicy(policy) {
+      return request('PUT', '/teacher/submission-policy', policy);
+    },
+    submissionTarget(id) {
+      return request('GET', '/questions/' + id + '?include_version=1');
+    },
+    submissions({ page, status, studentId }) {
+      const query = new URLSearchParams({ page, page_size: 20 });
+      if (status) query.set('status', status);
+      if (studentId) query.set('student_id', studentId);
+      return request('GET', '/submissions?' + query);
+    },
+    submission(id) {
+      return request('GET', '/submissions/' + id);
+    },
+    createSubmission(payload) {
+      return request('POST', '/submissions', payload);
+    },
+    resubmit(id, payload) {
+      return request('PUT', '/submissions/' + id, payload);
+    },
+    withdrawSubmission(id, attempt, status) {
+      /* 同一轮内驳回也会改变状态。不能让旧的待审页直接删掉刚下发的意见。 */
+      const expected = new URLSearchParams({ attempt, status });
+      return request('DELETE', '/submissions/' + id + '?' + expected);
+    },
+    reviewSubmission(id, payload) {
+      return request('POST', '/submissions/' + id + '/review', payload);
+    },
+
+    /** 已删除题目返回真实 404。在线编辑时，即使断网也不能用同号演示题填充表单。 */
+    questionDetail(id, { includeVersion = false } = {}) {
+      const read = () => request('GET', '/questions/' + id + (includeVersion ? '?include_version=1' : ''));
+      if (includeVersion && !OFFLINE_PROTOCOL) return read();
+      return withOfflineFallback(read, () => mockQuestionDetail(id));
     },
 
     /** 查询 AI 使用权限 GET /ai/access（v1.2）
@@ -1195,10 +1231,9 @@ const API = (() => {
 
     /** 修改题目 PUT /questions/{id} */
     updateQuestion(id, payload) {
-      return withOfflineFallback(
-        () => request('PUT', '/questions/' + id, payload),
-        () => mockUpdateQuestion(id, payload)
-      );
+      const write = () => request('PUT', '/questions/' + id, payload);
+      if (payload.version !== undefined) return write();
+      return withOfflineFallback(write, () => mockUpdateQuestion(id, payload));
     },
 
     /** 删除题目 DELETE /questions/{id} */

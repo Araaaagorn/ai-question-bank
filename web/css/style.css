@@ -97,6 +97,7 @@ body {
   padding: 8px 16px; font-size: 14px; border-radius: 8px; border: none;
   cursor: pointer; transition: background 0.2s;
 }
+a.btn { text-decoration: none; }
 .btn-primary { background: #2563eb; color: #fff; }
 .btn-primary:hover { background: #1d4ed8; }
 .btn-primary:disabled { background: #93b4f5; cursor: not-allowed; }
@@ -297,6 +298,50 @@ body {
   margin-top: 24px;
 }
 
+/* ── 投稿、审核和原题对照 ── */
+.submission-header, .submission-meta, .submission-pager, #reviewFilters,
+#reviewActions, #reviewPolicyFields, .submission-filter {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.submission-header { justify-content: space-between; margin-bottom: 16px; }
+.submission-header a, #reviewList a, .submission-hint a, .submission-meta a {
+  color: #1d4ed8; text-underline-offset: 3px; font-size: 14px;
+}
+#reviewList .q-card { cursor: default; overflow-wrap: anywhere; }
+#reviewList .q-card-title { color: #1f2937; font-size: 16px; text-decoration: none; }
+#reviewList .q-card-title:hover { text-decoration: underline; }
+.submission-hint, .submission-meta {
+  font-size: 13px; color: #4b5563; line-height: 1.7; margin-top: 6px;
+}
+.submission-meta { margin: 10px 0; gap: 4px 12px; }
+.submission-context { margin-bottom: 20px; font-size: 14px; }
+.submission-comment {
+  background: #f3f4f6; padding: 10px; margin: 10px 0; border-radius: 6px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px;
+}
+.submission-filter { margin-left: auto; }
+.submission-filter input { padding: 6px 10px; border-radius: 6px; border: 1px solid #d1d5db; width: 116px; }
+.submission-pager { justify-content: center; font-size: 14px; color: #4b5563; }
+.submission-pager button:disabled { cursor: default; opacity: 0.55; }
+#reviewPolicy summary { cursor: pointer; color: #1d4ed8; font-size: 15px; }
+#reviewPolicyFields, #reviewActions { border: 0; margin: 14px 0 0; font-size: 14px; }
+#reviewActions .form-group { flex-basis: 100%; margin-bottom: 0; }
+.submission-diff {
+  width: 100%; table-layout: fixed; border-collapse: collapse;
+  font-size: 14px; line-height: 1.6; margin-top: 10px;
+}
+.submission-diff th, .submission-diff td {
+  vertical-align: top; border: 1px solid #e5e7eb; text-align: left; padding: 8px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.submission-diff th:first-child { width: 74px; }
+.submission-diff thead { background: #f3f4f6; }
+.submission-diff .changed td:last-child { background: #ecfdf5; color: #065f46; }
+#questionSubmitForm .radio-label { display: inline-flex; }
+#questionSubmitForm input[type="radio"] { width: auto; }
+#questionSubmitForm .q-opt-label-input { width: 72px; }
+#questionSubmitForm .q-opt-text-input { min-width: 0; }
+
 /* ── Exam Export ── */
 .export-section {
   background: #fff;
@@ -322,6 +367,7 @@ body {
   .chat-header h2 { font-size: 14px; }
   .container { padding: 12px; }
   .navbar-inner { padding: 8px 0; gap: 6px; }
+  .submission-filter { margin-left: 0; }
   .navbar-user { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
   .q-card { padding: 14px 14px; }
   .chat-input-bar { padding: 10px; gap: 6px; }

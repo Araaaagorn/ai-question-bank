@@ -80,7 +80,7 @@ AI_REQUEST_TIMEOUT_MS=2000          # 内部HTTP总超时（含连接），毫�
 
 生产部署：复制 `server/.env.example` 为 `server/.env` 填写，由 systemd `EnvironmentFile` 加载。
 
-固定题目列表与详情的字段约定、登录要求及回归用例见 [docs/questions.md](docs/questions.md)。
+题目接口见 [docs/questions.md](docs/questions.md)。学生投稿、修改建议、教师审核与策略、多实例压测见 [docs/submissions.md](docs/submissions.md)。
 
 ## Pi Agent 后端
 

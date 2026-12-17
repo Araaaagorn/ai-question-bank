@@ -37,6 +37,8 @@
 | `src/routes.c` + `include/routes.h` | 路由 | /api/v1/* JSON API + 静态文件服务（防路径穿越） |
 | `src/ai_access.c` + `include/ai_access.h` | AI授权 | 复用共享SQLite连接查询权限，默认拒绝；增量建表不授权旧用户 |
 | `src/ai_client.c` + `include/ai_client.h` | AI 客户端 | libcurl 调用内部 Pi 任务接口（提交/查询/取消），不直接等待模型 |
+| `src/questions.c` | 题目读写 | 统一字段校验和版本，直接改题与审核发布共用当前请求的连接 |
+| `src/submissions.c` + `src/submission_schema.c` | [学生投稿与教师审核](submissions.md) | 新旧协议共用状态机、教师策略和审核事务，启动时迁移旧稿，结果写入事务发件箱 |
 | `src/exams.c` + `include/exams.h` | 试卷 | 试卷 CRUD、题目编排（增/删/排序/分值）、按角色列表过滤；数据存 kv_store 的 `edata` namespace，题目删除时联动清理引用 |
 | `src/export.c` + `include/export.h` | 导出 | 单份试卷导出 PDF/Markdown/LaTeX/DOCX 与导出策略（allow_export/allow_answers） |
 | `src/teacher_api.c` + `src/teacher_api_routes.c`（及对应头文件） | 教师 API | 教师 API 凭证加密托管、学生日额度校验/扣减/退还、教师 API 配置路由 |

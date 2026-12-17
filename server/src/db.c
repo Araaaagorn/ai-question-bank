@@ -80,7 +80,7 @@ static int seed_demo_accounts(sqlite3 *db) {
 
 /* ── 固定题目 seed（使用 kv_store） ── */
 
-int db_seed_questions(sqlite3 *db) {
+static int seed_questions_once(sqlite3 *db) {
     static const struct {
         const char *key;         /* 数字 ID */
         const char *seed_key;    /* 原始 seed_key（幂等检测用） */
@@ -113,9 +113,15 @@ int db_seed_questions(sqlite3 *db) {
     };
     int count = sizeof(questions) / sizeof(questions[0]);
 
-    /* 使用 "qdata" namespace 避免与 db_init 创建的 questions 表冲突 */
-    char *check = kv_get(db, "qdata", "1", "content");
-    if (check != NULL) { free(check); return 0; }
+    /* 首次初始化后即使 1 号题被删除，也不能在重启时复活它或覆盖其他题的修订。
+     * 旧库已经注册 qdata 时沿用已有数据，包括用户主动清空的题库。 */
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM kv_tables WHERE namespace='qdata'",
+                           -1, &st, NULL) != SQLITE_OK) return -1;
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_ROW) return 0;
+    if (rc != SQLITE_DONE) return -1;
 
     for (int i = 0; i < count; i++) {
         if (kv_set(db, "qdata", questions[i].key, "content", questions[i].content) != 0 ||
@@ -132,6 +138,14 @@ int db_seed_questions(sqlite3 *db) {
         }
     }
     return 0;
+}
+
+int db_seed_questions(sqlite3 *db) {
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
+    if (seed_questions_once(db) == 0 && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return 0;
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return -1;
 }
 
 /* ── 公开 API ── */

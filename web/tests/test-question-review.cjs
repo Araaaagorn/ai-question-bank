@@ -20,7 +20,8 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   check('C0 index.html 无重复 id', dup.length === 0, '重复: ' + dup.join(','));
   for (const need of ['page-question-submit', 'page-review', 'questionSubmitNavBtn', 'reviewNavBtn',
     'qsContent', 'qsAnswer', 'qsAnalysis', 'qsKnowledge', 'qsOptionsContainer',
-    'reviewTabPending', 'reviewTabRejected', 'reviewList']) {
+    'reviewTabPending', 'reviewTabRejected', 'reviewList', 'mySubmissionsNavBtn', 'reviewTabApproved',
+    'reviewAllow', 'reviewRequire', 'qsTeacher', 'qsContext', 'qsComment', 'reviewPager']) {
     check('C0 元素 #' + need + ' 存在且唯一', ids.filter((x) => x === need).length === 1);
   }
 }
@@ -105,7 +106,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   check('A6c student 投稿进入待审', rej.question.status === 'pending', 'status=' + rej.question.status);
   globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
   const rejected = await globalThis.__API.reviewQuestion(rej.question.id, 'reject');
-  check('A6d reject → rejected 终态', rejected.question.status === 'rejected');
+  check('A6d 旧接口 reject → rejected', rejected.question.status === 'rejected');
   const rejectedList = await globalThis.__API.questions({ status: 'rejected' });
   check('A6d rejected 队列可见该题', rejectedList.questions.some((q) => q.id === rej.question.id));
 
@@ -171,105 +172,224 @@ async function partB() {
   };
   globalThis.window = { location: { hash: '' }, addEventListener: () => {} };
 
-  let currentUser = null;
-  const calls = { create: [], review: [], listByStatus: [] };
-  let pendingFixture = { question: null };
-  globalThis.API = {
-    getToken: () => currentUser ? 'tok' : null,
-    getUser: () => currentUser,
-    setAuth: () => {}, clearAuth: () => {},
-    logout: () => Promise.resolve({}),
-    questions: (opts) => {
-      if (opts && opts.status) {
-        calls.listByStatus.push(opts.status);
-        return Promise.resolve({ questions: [pendingFixture.question].filter(Boolean) });
-      }
-      return Promise.resolve({ questions: [] });
-    },
-    questionDetail: () => Promise.resolve({ question: {} }),
-    createQuestion: (payload) => { calls.create.push(payload); return Promise.resolve({ question: { id: 99, status: 'pending' } }); },
-    reviewQuestion: (id, action) => { calls.review.push([id, action]); return Promise.resolve({ question: { id, status: 'active' } }); }
+  globalThis.confirm = () => true;
+  eval(webJs('api.js') + ';globalThis.API = API;');
+  const as = (id, role) => API.setAuth('token-' + id, { id, role });
+  const calls = [];
+  const last = () => calls[calls.length - 1];
+  const pending = {
+    id: 7, student_id: 3, status: 'pending', attempt: 2,
+    type: 'short_answer', content: '<script>x</script> 学生投稿题',
+    knowledge_points: ['一元一次方程'], options: [], answer: '1', analysis: '解析'
+  };
+  const approved = { ...pending, status: 'approved', approved_question_id: 55, owner_teacher_id: 2 };
+  const original = { id: 55, version: 5, type: 'short_answer', content: '<img>原题', answer: '2' };
+  const suggestion = {
+    ...pending, target_question_id: 55, base_question_version: 4, base_question: original,
+    status: 'rejected', reviewer_id: 2, review_comment: '<b>请更正</b>'
+  };
+  let rows = [pending], detail = pending;
+  let nextResponse = null;
+  const ok = (payload) => ({ ok: true, status: 200, json: async () => payload });
+  const failOnce = (status, code) => {
+    nextResponse = () => ({ ok: false, status, json: async () => ({ error: '失败', code }) });
+  };
+  globalThis.fetch = async (url, opts) => {
+    const path = url.replace('/api/v1/', '');
+    const body = opts.body && JSON.parse(opts.body);
+    const method = opts.method;
+    calls.push({ path, method, body, auth: opts.headers.Authorization });
+    if (nextResponse) {
+      const send = nextResponse;
+      nextResponse = null;
+      return send();
+    }
+    if (path === 'questions') return ok({ questions: [original] });
+    if (path === 'questions/55?include_version=1') return ok({ question: original });
+    if (path === 'submission-teachers') return ok({ teachers: [
+      { id: 2, display_name: '<img>老师', allow_submission: true, require_review: false },
+      { id: 6, username: '老师乙', allow_submission: false, require_review: true }
+    ] });
+    if (path === 'teacher/submission-policy') return ok(body || { allow_submission: true, require_review: true });
+    if (path.startsWith('submissions?')) {
+      const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
+      return ok({ submissions: rows, total: 21, page, page_size: 20 });
+    }
+    if (path === 'submissions/7' && method === 'GET') return ok({ submission: detail });
+    if (path === 'submissions/7' && method === 'PUT') return ok({ submission: { ...pending, attempt: 3 } });
+    if (/^submissions\/7\?attempt=2&status=(pending|rejected)$/.test(path) && method === 'DELETE') return ok({ status: 'ok' });
+    if (path === 'submissions' && method === 'POST') return ok({ submission: body.target_teacher_id ? approved : pending });
+    if (path === 'submissions/7/review' && method === 'POST') {
+      return ok({ submission: body.action === 'approve' ? approved : suggestion });
+    }
+    throw new Error('未预期的请求 ' + method + ' ' + path);
   };
   globalThis.ChatPage = { show() {}, resetConversations() {}, sendMessage() {}, cancel() {} };
   globalThis.AuthPage = { show() {}, handleLogin() {} };
   globalThis.RegisterPage = { show() {}, handleRegister() {} };
   globalThis.TeacherApiPage = { show() {}, load() {}, save() {}, toggle() {} };
-
-  /* 浏览器多 script 共享作用域 → 按 index.html 顺序拼接一次 eval */
   eval(webJs('utils.js') + webJs('questions.js') + webJs('question-submit.js') + webJs('review.js') + webJs('app.js')
     + ';globalThis.__route = route; globalThis.__QS = QuestionSubmitPage; globalThis.__RP = ReviewPage;');
-  const el = (id) => elements.get(id);
+  const el = (id) => document.getElementById(id);
   const qs = globalThis.__QS;
   const rp = globalThis.__RP;
-
-  /* B1/B2: 导航按钮显隐 */
-  currentUser = { id: 3, role: 'student' };
-  globalThis.window.location.hash = '#questions';
-  globalThis.__route();
-  check('B1a student 可见「投稿」入口', !el('questionSubmitNavBtn').isHidden());
-  check('B1b student 不见「审核」入口', el('reviewNavBtn').isHidden());
-
-  currentUser = { id: 2, role: 'teacher' };
-  globalThis.__route();
-  check('B2a teacher 可见「审核」入口', !el('reviewNavBtn').isHidden());
-  check('B2b teacher 也可见「投稿」入口', !el('questionSubmitNavBtn').isHidden());
-
-  /* B3: student 直接访问 #review → 无权限提示 */
-  currentUser = { id: 3, role: 'student' };
-  rp.show();
-  check('B3 student 进审核页显示无权限', /仅教师/.test(el('reviewErrorText').textContent), el('reviewErrorText').textContent);
-
-  /* B4: teacher 审核页渲染（XSS 转义 + 按钮存在） */
-  currentUser = { id: 2, role: 'teacher' };
-  pendingFixture.question = {
-    id: 7, content: '<script>x</script> 学生投稿题', type: 'single_choice',
-    knowledge_points: ['一元一次方程'], options: [{ label: 'A', text: '1' }], answer: 'A', analysis: '解析'
+  const goto = async (hash) => {
+    window.location.hash = hash;
+    globalThis.__route();
+    await tick();
   };
-  rp.show();
-  await tick(); await tick();
-  const html = el('reviewList').innerHTML;
-  check('B4a 待审队列渲染题干且 XSS 转义', html.includes('&lt;script&gt;') && !html.includes('<script>'));
-  check('B4b 通过/驳回按钮存在', html.includes('ReviewPage.approve(7)') && html.includes('ReviewPage.reject(7)'));
+  const html = () => el('reviewList').innerHTML;
+  const message = () => el('questionSubmitMsg').innerHTML;
 
-  /* B5: approve 调 API 并刷新列表 */
-  calls.review.length = 0; calls.listByStatus.length = 0;
-  await rp.approve(7);
-  check('B5 approve 调用 reviewQuestion(7, approve)', JSON.stringify(calls.review) === '[[7,"approve"]]', JSON.stringify(calls.review));
-  check('B5b 审核后刷新队列', calls.listByStatus.includes('pending'));
+  as(3, 'student');
+  await goto('#questions');
+  check('B1 学生可投稿、查看本人投稿、选择原题，审核入口隐藏',
+    !el('questionSubmitNavBtn').isHidden() && !el('mySubmissionsNavBtn').isHidden() &&
+    el('reviewNavBtn').isHidden() && el('questionsList').innerHTML.includes('#question-submit/55'));
+  await goto('#review');
+  check('B2 学生直达审核路由不可查看', el('reviewList').innerHTML === '' && /仅教师/.test(el('reviewErrorText').textContent));
 
-  /* B6: 学生投稿页提交 → pending 提示 */
-  currentUser = { id: 3, role: 'student' };
-  qs.show();
-  el('qsContent').value = '我的投稿';
+  await goto('#question-submit');
+  const menu = el('qsTeacher').innerHTML;
+  check('B3 目标教师、公共队列、关闭策略及姓名转义', menu.includes('公共队列') && menu.includes('自动通过')
+    && menu.includes('"6" disabled') && menu.includes('&lt;img&gt;'));
+  el('qsContent').value = '我的题';
   el('qsAnswer').value = 'A';
-  /* 模拟已有一个选项行：直接调用内部不可行，走 collectPayload 无选项 → mock 校验在前端不做，API stub 不校验 */
+  const beforeSubmit = calls.length;
+  await Promise.all([qs.submit(), qs.submit()]);
+  check('B4 公共队列只提交一次，不指定教师', calls.length === beforeSubmit + 1 && last().path === 'submissions' &&
+    !('target_teacher_id' in last().body) && /等待教师审核/.test(message()));
+  await goto('#question-submit');
+  el('qsTeacher').value = '2';
   await qs.submit();
-  check('B6a 提交调用 createQuestion', calls.create.length === 1, 'calls=' + calls.create.length);
-  check('B6b 显示待审核提示', /等待教师审核/.test(el('questionSubmitMsg').textContent), el('questionSubmitMsg').textContent);
+  check('B5 指定教师自动通过显示入库链接', last().body.target_teacher_id === 2 &&
+    message().includes('自动通过') && message().includes('#chat/55'));
+  await goto('#question-submit/55');
+  check('B6 原题预填并展示版本', el('qsContent').value === original.content &&
+    el('qsTeacherGroup').isHidden() && el('qsContext').innerHTML.includes('v5'));
+  el('qsContent').value = '修正的题';
+  failOnce(409, 'SUBMISSION_VERSION_CONFLICT');
+  await qs.submit();
+  check('B7 建议快照原题版本，冲突保留草稿', last().body.target_question_id === 55 &&
+    last().body.base_question_version === 5 && !('target_teacher_id' in last().body) &&
+    el('qsContent').value === '修正的题' && /版本/.test(el('questionSubmitError').textContent));
+  nextResponse = () => { throw new TypeError('Failed to fetch'); };
+  await qs.submit();
+  check('B8 写请求断网不伪造成功', !el('questionSubmitError').isHidden() &&
+    el('questionSubmitMsg').isHidden() && !el('questionSubmitBtn').disabled);
 
-  /* B7: 路由切换无残留 */
-  currentUser = { id: 2, role: 'teacher' };
-  globalThis.window.location.hash = '#review';
-  globalThis.__route();
-  check('B7a #review 显示审核页', !el('page-review').isHidden());
-  globalThis.window.location.hash = '#questions';
-  globalThis.__route();
-  check('B7b 回列表后审核页隐藏', el('page-review').isHidden() && el('page-question-submit').isHidden());
+  rows = [pending, approved, suggestion];
+  await goto('#submissions');
+  check('C1 我的投稿不传 student_id，展示各状态、驳回意见、题目链接', last().path === 'submissions?page=1&page_size=20' &&
+    last().auth === 'Bearer token-3' && /待审核/.test(html()) && /已通过/.test(html()) && /已驳回/.test(html()) &&
+    html().includes('&lt;b&gt;请更正') && !html().includes('<script>') && html().includes('#chat/55'));
+  await rp.move(1);
+  check('C2 分页请求及页码', last().path.includes('page=2') && el('reviewNext').disabled && !el('reviewPrev').disabled);
+  let resolveOld;
+  nextResponse = () => new Promise((resolve) => { resolveOld = resolve; });
+  const slow = rp.switchStatus('rejected');
+  rows = [approved];
+  await rp.switchStatus('approved');
+  resolveOld(ok({ submissions: [suggestion], total: 1, page: 1, page_size: 20 }));
+  await slow;
+  check('C3 慢响应不覆盖最新筛选结果', /已通过/.test(html()) && !/已驳回/.test(html()));
+  detail = approved;
+  await goto('#submissions/7');
+  check('C4 通过后不可撤回或重提', !html().includes('withdraw()') && !html().includes('edit()'));
+  detail = suggestion;
+  await goto('#submissions/7');
+  check('C5 驳回可重提，展示意见和字段差异', html().includes('edit()') && html().includes('withdraw()') &&
+    html().includes('changed') && html().includes('&lt;img&gt;原题') && !html().includes('<b>'));
+  await rp.edit();
+  check('C6 重新加载原题当前版本并保留上次建议', last().path === 'questions/55?include_version=1' &&
+    el('qsContext').innerHTML.includes('原题已更新') && el('qsContent').value === suggestion.content);
+  await qs.submit();
+  check('C7 PUT 携带最新版本和轮次，不改归属及审核字段', last().method === 'PUT' && last().path === 'submissions/7' &&
+    last().body.base_question_version === 5 && last().body.attempt === 2 &&
+    !('target_teacher_id' in last().body || 'target_question_id' in last().body || 'review_comment' in last().body) &&
+    message().includes('第 3 轮'));
+  detail = pending;
+  await goto('#submissions/7');
+  check('C8 待审只可撤回', html().includes('withdraw()') && !html().includes('edit()'));
+  failOnce(409, 'SUBMISSION_ALREADY_REVIEWED');
+  await rp.withdraw();
+  check('C9a 旧页撤回附带待审状态，竞争失败后不显示成功', last().method === 'DELETE' &&
+    last().path === 'submissions/7?attempt=2&status=pending' && !el('reviewError').isHidden() && el('reviewMsg').isHidden());
+  detail = suggestion;
+  await rp.load();
+  check('C9b 刷新后能读取刚下发的审核意见', html().includes('请更正'));
+  await rp.withdraw();
+  check('C9c 驳回后按最新状态撤回，成功后隐藏详情', last().method === 'DELETE' &&
+    last().path === 'submissions/7?attempt=2&status=rejected' &&
+    !html().includes('withdraw()') && /已撤回/.test(el('reviewMsg').textContent));
+  failOnce(404, 'SUBMISSION_NOT_FOUND');
+  await goto('#submissions/7');
+  check('C10 他人或已撤回详情 404 无离线回退', !el('reviewError').isHidden() && !html());
 
-  /* B8: admin 进审核页——队列可见但无审核按钮（POST /review 对 admin 403） */
-  currentUser = { id: 1, role: 'admin' };
-  pendingFixture.question = {
-    id: 8, content: 'admin 视角的待审题', type: 'short_answer',
-    knowledge_points: [], options: [], answer: 'x', analysis: ''
-  };
-  globalThis.window.location.hash = '#review';
-  globalThis.__route();
-  await tick(); await tick();
-  const adminHtml = el('reviewList').innerHTML;
-  check('B8a admin 可见待审队列', adminHtml.includes('admin 视角的待审题'));
-  check('B8b admin 无审核按钮且显示提示', !adminHtml.includes('ReviewPage.approve(') && adminHtml.includes('仅教师可执行审核操作'), adminHtml.slice(-80));
-  check('B8c admin 可见「审核」入口', !el('reviewNavBtn').isHidden());
+  as(2, 'teacher');
+  rows = [pending];
+  await goto('#review');
+  check('D1 教师可查队列、个人策略、建题，学生入口隐藏', !el('reviewNavBtn').isHidden() &&
+    !el('questionSubmitNavBtn').isHidden() && el('mySubmissionsNavBtn').isHidden() &&
+    !el('reviewPolicy').isHidden() && el('reviewRequire').checked &&
+    html().includes('&lt;script&gt;') && html().includes('#review/7'));
+  el('reviewRequire').checked = false;
+  await rp.savePolicy();
+  check('D2 PUT 保存教师策略', last().path === 'teacher/submission-policy' && last().method === 'PUT' &&
+    last().body.allow_submission === true && last().body.require_review === false);
+  el('reviewStudent').value = '3';
+  await rp.filterStudent();
+  check('D3 状态与学生筛选', last().path.includes('status=pending&student_id=3'));
+  detail = { ...pending, moderation_status: 'pending' };
+  await goto('#review/7');
+  const beforeWait = calls.length;
+  await rp.review('approve');
+  check('D4 等待内容复核不允许操作', !html().includes('ReviewPage.review') &&
+    html().includes('需先通过') && calls.length === beforeWait);
+  detail = { ...pending, moderation_status: 'approved' };
+  await goto('#review/7');
+  check('D4b 已复核允许审核，不可直接修改内容', html().includes('ReviewPage.review') && !html().includes('ReviewPage.edit()'));
+  detail = { ...pending, student_id: 2 };
+  await goto('#review/7');
+  check('D4c 角色变更后不可自审', html().includes('不能审核自己') && !html().includes('ReviewPage.review'));
+  detail = pending;
+  await goto('#review/7');
+  check('D5 教师可审核或修改后通过', html().includes('通过') && html().includes('驳回') && html().includes('修改后通过'));
+  el('reviewComment').value = '';
+  await rp.review('reject');
+  check('D6 驳回提示填写意见', /驳回意见/.test(el('reviewErrorText').textContent));
+  el('reviewComment').value = '请更正';
+  await rp.review('reject');
+  check('D7 驳回携带意见和轮次', last().path === 'submissions/7/review' &&
+    last().body.action === 'reject' && last().body.comment === '请更正' && last().body.attempt === 2 && html().includes('已驳回'));
+  await goto('#review/7');
+  el('reviewComment').value = '更正答案';
+  await rp.edit();
+  el('qsAnswer').value = '4';
+  await qs.submit();
+  check('D8 修改后通过为同一审核请求', last().path === 'submissions/7/review' && last().method === 'POST' &&
+    last().body.question.answer === '4' && last().body.comment === '更正答案' && last().body.action === 'approve');
+  await goto('#review/7');
+  failOnce(409, 'SUBMISSION_ALREADY_REVIEWED');
+  const beforeReview = calls.length;
+  await Promise.all([rp.review('approve'), rp.review('approve')]);
+  check('D9 重复点击只审核一次，409 可刷新', calls.length === beforeReview + 1 &&
+    el('reviewErrorText').textContent.includes('已处理') && !el('reviewError').isHidden());
+  await rp.load();
+  await rp.review('approve');
+  check('D10 普通通过无修改载荷，显示题目链接', !('question' in last().body) && html().includes('#chat/55'));
 
+  as(1, 'admin');
+  await goto('#review');
+  check('E1 管理员可见队列但不可配置策略', !el('reviewNavBtn').isHidden() &&
+    el('reviewPolicy').isHidden() && html().includes('学生投稿题') && !html().includes('查看并审核'));
+  await goto('#review/7');
+  const beforeAdmin = calls.length;
+  await rp.review('approve');
+  check('E2 管理员详情只读，直接调用也不发送审核', html().includes('仅教师可执行') &&
+    !html().includes('ReviewPage.review(') && beforeAdmin === calls.length);
+  await goto('#questions');
+  check('E3 跨页后编辑器和详情均隐藏', el('page-review').isHidden() && el('page-question-submit').isHidden());
   console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败');
   process.exit(fail ? 1 : 0);
 }

@@ -299,7 +299,7 @@ AI 层（ai_client.c）  →  大模型代理调用
 
 ### 7.3 API 文档
 
-当前接口契约以模块文档为准：`docs/auth.md`（认证）、`docs/questions.md`（题目）、`docs/exams.md`（试卷）、`docs/export.md`（导出）、`docs/teacher-api.md`（教师 API）、`docs/pi-chat-api.md`（前端 AI 对话）、`docs/ai-access.md`（AI 授权）、`docs/kvstore.md`（存储层）。后端开发必须严格按对应模块文档的接口签名实现，新接口先落模块文档再写代码。
+当前接口契约以模块文档为准：`docs/auth.md`（认证）、`docs/questions.md`（题目）、`docs/submissions.md`（投稿与审核）、`docs/exams.md`（试卷）、`docs/export.md`（导出）、`docs/teacher-api.md`（教师 API）、`docs/pi-chat-api.md`（前端 AI 对话）、`docs/ai-access.md`（AI 授权）、`docs/kvstore.md`（存储层）。后端开发必须严格按对应模块文档的接口签名实现，新接口先落模块文档再写代码。
 
 ---
 
@@ -337,7 +337,7 @@ AI 层（ai_client.c）  →  大模型代理调用
 - 测试组：
   - `auth/`：登录成功/失败、注册校验、token 校验、登出
   - `health/`：健康检查（case_1.sh）
-  - `questions/`：题目列表/详情、401/404/405/500、旧库迁移（+ check_api.py + db_test.c）
+  - `questions/`：题目 CRUD、旧库迁移、投稿状态与双实例并发（check_api.py / db_test.c / check_submissions.py）
   - `kv/`：kv_store 单元测试（case_unit.c，18 断言，不依赖 server 进程）
   - `exams/`：试卷存储层单元测试 + 试卷接口回归（+ check_exams.py）
   - `export/`：试卷导出回归（PDF/MD/LaTeX/DOCX + 策略）
