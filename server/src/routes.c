@@ -254,6 +254,13 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
             goto done;
     }
     status = submissions_handle(db, conn, &user, url, method, input, out, &code, &error);
+    /* 审计兼容：新题创建返回的题目 id 不在 URL 中，从响应体补齐 target_id。 */
+    if (current_audit && !current_audit->target[0] && out) {
+        const cJSON *question = cJSON_GetObjectItem(out, "question");
+        const cJSON *id = question ? cJSON_GetObjectItem(question, "id") : NULL;
+        if (id && cJSON_IsNumber(id))
+            snprintf(current_audit->target, sizeof(current_audit->target), "%d", id->valueint);
+    }
 done:
     cJSON_Delete(input);
     if (status == 405) {
