@@ -19,6 +19,8 @@ const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, i
 const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access);
 int teacher_api_refund(sqlite3 *db, sqlite3_int64 charge_id);
+/* 用量只读聚合：teacher>0 该教师视图，teacher=0 全局视图（管理员）。成功返回 NULL，*out 由调用者 cJSON_Delete。 */
+const char *teacher_api_usage(sqlite3 *db, int teacher, cJSON **out);
 void teacher_api_clear(TeacherExecution *execution);
 void teacher_api_clear_request(cJSON *request);
 int teacher_api_error_status(const char *code);

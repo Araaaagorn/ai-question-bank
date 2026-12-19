@@ -284,6 +284,8 @@ AI 层（ai_client.c）  →  大模型代理调用
 /api/v1/questions[/{id}]    → 题目列表/详情/新增/修改/删除（读全角色，写 teacher/admin）【已实现】
 /api/v1/exams/*             → 试卷组织与浏览、状态切换、导出与导出策略（F03/F09）【已实现】
 /api/v1/teacher/ai-api      → 教师 API 配置（GET/PUT/PATCH，仅 teacher）【已实现】
+/api/v1/teacher/ai-usage    → 教师本人 AI 用量统计（GET，仅 teacher）【已实现】
+/api/v1/admin/usage-stats   → 全局 AI 用量统计（GET，仅 admin）【已实现】
 /api/v1/ai/access           → AI 权限/配额预检查【已实现】
 /api/v1/chat[/{job_id}]     → AI 解答异步任务（提交/查询/取消）【已实现】
 /api/v1/conversations/*     → 分支对话树【规划中，当前仅线性同题追问】

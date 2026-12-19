@@ -17,6 +17,7 @@
 - PATCH /admin/users/{id} 提交 {"status":"disabled"} 或 {"role":"teacher"}，每次只修改一项 → 200 {"user":{...}}。禁止禁用或降级本人。变更立即撤销目标账号旧会话。
 - PUT /admin/users/{id}/password {"new_password":"..."} → 200 {"status":"ok"}，旧会话撤销。
 - GET /admin/audit-logs?actor_id=&action=&module=&from=&to=&page=1&page_size=20 → {"logs":[...],"total":n,"page":1,"page_size":20}，时间为 Unix 秒闭区间，按时间和 ID 倒序。记录包含 id、actor_id（未知可空）、action、module、target_id、result、created_at、request_id、input_tokens、output_tokens（无用量可空）。筛选为精确匹配，模块 auth、users、questions、exams、ai、teacher_api、ai_access。结果 success 或 failure。
+- GET /admin/usage-stats → {"total_calls":n,"teachers":n,"by_day":[{"day":"YYYY-MM-DD","calls":n}],"by_teacher":[{"teacher_id":n,"calls":n}]}：全局 AI 调用统计（详细功能说明书 §7.2），聚合 `teacher_ai_usage` 净扣减（已释放预扣不计，教师本人调用本就不扣学生额度故不计入）。by_day 按 Asia/Shanghai 自然日升序，by_teacher 按调用数降序、同数按 teacher_id 升序；teachers 为有净用量的教师数。仅 admin，非 GET 405。
 - 两种列表分页从 1 开始，每页 1–100。选填参数留空时建议省略。错误统一含 error，可附 code。401 未登录，403 无权限，404 不存在，409 重名或管理员操作自身冲突，400 参数错误，500 存储或密码处理失败。
 
 ## 并发和升级

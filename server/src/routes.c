@@ -1626,7 +1626,7 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
                                const char *method, const char *body,
                                size_t body_len, const AppConfig *cfg,
                                sqlite3 *db /* 每请求独占连接，替换原 cfg.db（契约 §3.5） */) {
-    if (!strcmp(url,"/api/v1/teacher/ai-api") ||
+    if (!strcmp(url,"/api/v1/teacher/ai-api") || !strcmp(url,"/api/v1/teacher/ai-usage") ||
         (!strcmp(url,"/api/v1/ai/access") && cfg->ai_routing_mode && !strcmp(cfg->ai_routing_mode,"teacher")))
         return teacher_api_route(conn,url,method,body,body_len,cfg,db);
     /* GET /api/v1/health */
@@ -1639,6 +1639,7 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
     if (!strcmp(url, "/api/v1/auth/login") || !strcmp(url, "/api/v1/auth/register") ||
         !strcmp(url, "/api/v1/me/profile") || !strcmp(url, "/api/v1/me/password") ||
         !strcmp(url, "/api/v1/admin/users") || !strcmp(url, "/api/v1/admin/audit-logs") ||
+        !strcmp(url, "/api/v1/admin/usage-stats") ||
         !strncmp(url, "/api/v1/admin/users/", sizeof("/api/v1/admin/users/") - 1))
         return account_route(conn, url + sizeof("/api/v1") - 1, method, body, body_len, db);
 
