@@ -117,3 +117,7 @@ PiChatClient.sendPiChat支持可选idempotencyKey；浏览器提供安全随机�
 ## 服务边界
 
 浏览器只能调用 /api/v1。/internal/v1/queue、/internal/v1/ops 需要独立内部服务 token，由Pi、dispatcher、monitor使用；前端不连接Redis，不接触这些凭据。Node仅通过消费组执行，C管理身份、所有权、配置、额度、任务与上下文持久化。
+
+## 与主线导入、用量统计的集成
+
+已验证main@8ff5a10：批量导入的生效题沿用teacher_id取得教师API，教师参数同样生效；GET /teacher/ai-usage与GET /admin/usage-stats沿用主线只读聚合，Streams预扣及退次后的净次数同步可见。管理员health-stats是运维指标，两种统计不互相替代。主线批量导出入口及页面保持可用。

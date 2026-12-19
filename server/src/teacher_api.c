@@ -315,6 +315,92 @@ done:
     pthread_mutex_unlock(&g_teacher_txn_lock);
     return ok ? 0 : -1;
 }
+/* AI 用量只读聚合（详细功能说明书 §5.8/§7.2）：teacher>0 为该教师视图
+ * （total_calls/by_day/by_student），teacher=0 为全局视图
+ * （total_calls/teachers/by_day/by_teacher，供管理员）。
+ * 数据为 teacher_ai_usage 净扣减：已释放预扣不计，净额为 0 的分组不出现；
+ * day 与配额同口径（Asia/Shanghai 自然日的纪元日），响应转为 YYYY-MM-DD。 */
+static int day_text(sqlite3_int64 day, char out[11]) {
+    /* day 是东八区纪元日：day*86400 即「该上海自然日 00:00 的 UTC+8 时刻」平移到 UTC 零点，
+     * 直接按 UTC 格式化就是上海日历日期（再减 28800 会倒退一天）。 */
+    time_t t = (time_t)(day * 86400);
+    struct tm utc;
+    return gmtime_r(&t, &utc) && strftime(out, 11, "%Y-%m-%d", &utc) == 10 ? 0 : -1;
+}
+
+const char *teacher_api_usage(sqlite3 *db, int teacher, cJSON **out) {
+    *out = NULL;
+    cJSON *root = cJSON_CreateObject();
+    cJSON *by_day = cJSON_CreateArray(), *by_peer = cJSON_CreateArray();
+    if (!root || !by_day || !by_peer) {
+        cJSON_Delete(root); cJSON_Delete(by_day); cJSON_Delete(by_peer);
+        return UNAVAILABLE;
+    }
+    sqlite3_int64 total = 0, peers = 0;
+    int ok = 0;
+    pthread_mutex_lock(&g_teacher_txn_lock);
+    if (!run(db, "BEGIN")) {
+        sqlite3_stmt *s = NULL;
+        int rc = SQLITE_OK;
+        ok = 1;
+        if (prepare(db, teacher ? "SELECT coalesce(sum(used),0) FROM teacher_ai_usage WHERE teacher_id=?"
+                                : "SELECT coalesce(sum(used),0) FROM teacher_ai_usage", &s)) ok = 0;
+        if (ok && teacher) sqlite3_bind_int(s, 1, teacher);
+        if (ok && sqlite3_step(s) == SQLITE_ROW) total = sqlite3_column_int64(s, 0);
+        else ok = 0;
+        sqlite3_finalize(s); s = NULL;
+        if (ok && prepare(db, teacher ? "SELECT day,sum(used) FROM teacher_ai_usage WHERE teacher_id=? "
+                                        "GROUP BY day HAVING sum(used)>0 ORDER BY day"
+                                      : "SELECT day,sum(used) FROM teacher_ai_usage "
+                                        "GROUP BY day HAVING sum(used)>0 ORDER BY day", &s)) ok = 0;
+        if (ok && teacher) sqlite3_bind_int(s, 1, teacher);
+        while (ok && (rc = sqlite3_step(s)) == SQLITE_ROW) {
+            char text[11];
+            cJSON *entry = cJSON_CreateObject();
+            ok = entry && !day_text(sqlite3_column_int64(s, 0), text) &&
+                 cJSON_AddStringToObject(entry, "day", text) &&
+                 cJSON_AddNumberToObject(entry, "calls", (double)sqlite3_column_int64(s, 1));
+            if (ok && !cJSON_AddItemToArray(by_day, entry)) ok = 0;
+            if (!ok) cJSON_Delete(entry);   /* 挂接成功后 ok 保持 1，不会走到这里 */
+        }
+        if (rc != SQLITE_DONE) ok = 0;
+        sqlite3_finalize(s); s = NULL;
+        if (ok && prepare(db, teacher ? "SELECT student_id,sum(used) t FROM teacher_ai_usage WHERE teacher_id=? "
+                                        "GROUP BY student_id HAVING t>0 ORDER BY t DESC, student_id"
+                                      : "SELECT teacher_id,sum(used) t FROM teacher_ai_usage "
+                                        "GROUP BY teacher_id HAVING t>0 ORDER BY t DESC, teacher_id", &s)) ok = 0;
+        if (ok && teacher) sqlite3_bind_int(s, 1, teacher);
+        while (ok && (rc = sqlite3_step(s)) == SQLITE_ROW) {
+            cJSON *entry = cJSON_CreateObject();
+            ok = entry &&
+                 cJSON_AddNumberToObject(entry, teacher ? "student_id" : "teacher_id",
+                                         (double)sqlite3_column_int64(s, 0)) &&
+                 cJSON_AddNumberToObject(entry, "calls", (double)sqlite3_column_int64(s, 1));
+            if (ok && !cJSON_AddItemToArray(by_peer, entry)) ok = 0;
+            if (!ok) cJSON_Delete(entry);
+            else if (!teacher) peers++;
+        }
+        if (rc != SQLITE_DONE) ok = 0;
+        sqlite3_finalize(s);
+        if (run(db, ok ? "COMMIT" : "ROLLBACK")) ok = 0;
+    }
+    pthread_mutex_unlock(&g_teacher_txn_lock);
+    if (ok) {
+        ok = cJSON_AddNumberToObject(root, "total_calls", (double)total) &&
+             (teacher || cJSON_AddNumberToObject(root, "teachers", (double)peers));
+        if (ok && !cJSON_AddItemToObject(root, "by_day", by_day)) ok = 0;
+        else if (ok) by_day = NULL;     /* 已挂接，归 root 所有 */
+        if (ok && !cJSON_AddItemToObject(root, teacher ? "by_student" : "by_teacher", by_peer)) ok = 0;
+        else if (ok) by_peer = NULL;
+    }
+    if (!ok) {
+        cJSON_Delete(root); cJSON_Delete(by_day); cJSON_Delete(by_peer);
+        return UNAVAILABLE;
+    }
+    *out = root;
+    return NULL;
+}
+
 void teacher_api_clear(TeacherExecution *execution) { OPENSSL_cleanse(execution,sizeof(*execution)); }
 int teacher_api_verify_all(const AppConfig *cfg,sqlite3 *db) {
     sqlite3_stmt *s=NULL;

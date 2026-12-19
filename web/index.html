@@ -13,6 +13,7 @@
       <span class="navbar-brand">AI+题库</span>
       <span class="navbar-user" id="userInfo"></span>
       <button class="btn btn-sm" id="examsNavBtn" onclick="app.openExams()">试卷</button>
+      <button class="btn btn-sm" id="exportsNavBtn" onclick="app.openExports()">批量导出</button>
       <a class="btn btn-sm btn-secondary hidden" id="questionSubmitNavBtn" href="#question-submit">投稿</a>
       <a class="btn btn-sm btn-secondary hidden" id="mySubmissionsNavBtn" href="#submissions">我的投稿</a>
       <a class="btn btn-sm btn-secondary hidden" id="reviewNavBtn" href="#review">审核</a>
@@ -505,6 +506,7 @@
           <label class="radio-label"><input type="checkbox" id="examExportOptions" checked /> 选项</label>
           <label class="radio-label"><input type="checkbox" id="examExportAnswers" checked /> 答案</label>
           <label class="radio-label"><input type="checkbox" id="examExportAnalysis" checked /> 解析</label>
+          <label class="radio-label"><input type="checkbox" id="examExportAI" /> AI 解答</label>
           <button class="btn btn-sm btn-primary" id="examExportBtn" onclick="ExamViewPage.export()">导出</button>
         </div>
         <p id="examExportMsg" class="form-hint hidden"></p>
@@ -521,6 +523,52 @@
       </div>
 
       <div id="examQuestions"></div>
+    </div>
+  </div>
+
+  <!-- ====== 批量导出页（工作包 E2，docs/export.md §9） ====== -->
+  <div id="page-exports" class="page hidden">
+    <div class="container">
+      <div class="chat-header">
+        <button class="btn btn-sm" onclick="app.navigate('#exams')">← 试卷列表</button>
+        <h2>批量导出</h2>
+      </div>
+      <div id="exportsLoading" class="loading">加载中...</div>
+      <div id="exportsError" class="error-box hidden">
+        <span id="exportsErrorText"></span>
+        <button class="btn btn-sm btn-secondary" onclick="app.reloadExports()">重试</button>
+      </div>
+
+      <!-- 第一步：勾选试卷与导出选项（契约 §9.2，1–20 卷、统一格式与选项） -->
+      <div id="exportsPicker">
+        <div class="export-bar">
+          <select id="exportsFormat" class="chat-mode-select" title="导出格式">
+            <option value="pdf">PDF</option>
+            <option value="markdown">Markdown</option>
+            <option value="latex">LaTeX</option>
+            <option value="docx">Word (docx)</option>
+          </select>
+          <label class="radio-label"><input type="checkbox" id="exportsOptions" checked /> 选项</label>
+          <label class="radio-label"><input type="checkbox" id="exportsAnswers" checked /> 答案</label>
+          <label class="radio-label"><input type="checkbox" id="exportsAnalysis" checked /> 解析</label>
+          <label class="radio-label"><input type="checkbox" id="exportsAI" /> AI 解答</label>
+          <button class="btn btn-sm btn-primary" id="exportsCreateBtn" onclick="ExportsPage.create()">创建导出作业</button>
+        </div>
+        <p id="exportsPickerMsg" class="form-hint">勾选 1–20 份试卷后创建；作业 24 小时内有效，失败卷可重试。</p>
+        <div id="exportsExamList" class="questions-list"></div>
+      </div>
+
+      <!-- 第二步：作业进度（轮询即推进，契约 §9.3；下载走 §9.5） -->
+      <div id="exportsJob" class="hidden">
+        <div class="chat-header">
+          <h3 id="exportsJobTitle">导出作业</h3>
+          <button class="btn btn-sm" id="exportsRefreshBtn" onclick="ExportsPage.refresh()">刷新进度</button>
+          <button class="btn btn-sm btn-secondary hidden" id="exportsRetryBtn" onclick="ExportsPage.retryAll()">重试失败卷</button>
+          <button class="btn btn-sm" id="exportsNewBtn" onclick="ExportsPage.reset()">新作业</button>
+        </div>
+        <p id="exportsJobMsg" class="form-hint hidden"></p>
+        <div id="exportsItems" class="questions-list"></div>
+      </div>
     </div>
   </div>
 
@@ -647,6 +695,7 @@
   <script src="/js/question-submit.js"></script>
   <script src="/js/review.js"></script>
   <script src="/js/exams.js"></script>
+  <script src="/js/exports.js"></script>
   <script src="/js/exam-form.js"></script>
   <script src="/js/teacher-api.js"></script>
   <script src="/js/accounts.js"></script>

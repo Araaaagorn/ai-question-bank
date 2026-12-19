@@ -7,6 +7,7 @@
 #include "accounts.h"
 #include "audit.h"
 #include "auth.h"
+#include "teacher_api.h"
 
 static enum MHD_Result respond(struct MHD_Connection *conn, int status,
                                cJSON *result, const char *message) {
@@ -205,6 +206,15 @@ enum MHD_Result account_route(struct MHD_Connection *conn, const char *path,
     int get = !strcmp(method, "GET");
     if (!strcmp(path, "/admin/audit-logs"))
         return get ? audit_handle_list(conn, db) : respond(conn, 405, NULL, NULL);
+    if (!strcmp(path, "/admin/usage-stats")) {
+        if (!get) return respond(conn, 405, NULL, NULL);
+        cJSON *stats = NULL;
+        if (teacher_api_usage(db, 0, &stats)) {
+            cJSON_Delete(stats);
+            return respond(conn, 500, NULL, NULL);
+        }
+        return respond(conn, 200, stats, NULL);
+    }
     cJSON *out = cJSON_CreateObject();
     if (!out) return respond(conn, 500, NULL, NULL);
     const char *error = NULL;

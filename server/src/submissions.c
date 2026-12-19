@@ -6,6 +6,7 @@
 #include <string.h>
 #include "submissions.h"
 #include "questions.h"
+#include "question_import.h"
 #include "exams.h"
 #include "ids.h"
 #include "kv_store.h"
@@ -623,6 +624,82 @@ static int active_question(Request *r, int id, const char *method, int is_review
     return status;
 }
 
+/* POST /api/v1/questions/import：结构化文本批量导入（TEA-10）。
+ * 逐题复用 question_prepare 校验；写入与直接建题同规则（归属导入者、version=1）。
+ * dry_run 只解析校验不写库。单题失败隔离，存储失败整批回滚（外层事务）。 */
+static int import_questions(Request *r) {
+    if (!role(r, "teacher") && !role(r, "admin")) return forbidden(r);
+    const cJSON *fmt = item(r->body, "format"), *txt = item(r->body, "text");
+    const cJSON *dry = item(r->body, "dry_run");
+    for (const cJSON *f = r->body ? r->body->child : NULL; f; f = f->next)
+        if (strcmp(f->string, "format") && strcmp(f->string, "text") &&
+            strcmp(f->string, "dry_run"))
+            return invalid(r);
+    if (!fmt || !cJSON_IsString(fmt) || !txt || !cJSON_IsString(txt) ||
+        (dry && !cJSON_IsBool(dry)))
+        return invalid(r);
+
+    const char *problem = NULL;
+    cJSON *parsed = question_import_parse(fmt->valuestring, txt->valuestring, &problem);
+    if (!parsed) return fail(r, 400, "INVALID_REQUEST", problem);
+    int dry_run = dry && cJSON_IsTrue(dry);
+
+    cJSON *results = cJSON_AddArrayToObject(r->out, "results");
+    if (!results || (dry_run && !cJSON_AddBoolToObject(r->out, "dry_run", 1))) {
+        cJSON_Delete(parsed);
+        return 500;
+    }
+    int imported = 0, failed = 0, index = 0;
+    const cJSON *q;
+    cJSON_ArrayForEach(q, parsed) {
+        index++;
+        cJSON *entry = cJSON_CreateObject();
+        if (!entry || !attach(results, NULL, entry) ||
+            !cJSON_AddNumberToObject(entry, "index", index)) {
+            cJSON_Delete(parsed);
+            return 500;
+        }
+        cJSON *fields = NULL;
+        const char *reason = NULL;
+        if (question_prepare(q, NULL, &fields, &reason) != 200) {
+            failed++;
+            if (!cJSON_AddStringToObject(entry, "status", "error") ||
+                !cJSON_AddStringToObject(entry, "reason", reason ? reason : "字段校验失败")) {
+                cJSON_Delete(parsed);
+                return 500;
+            }
+            continue;
+        }
+        imported++;
+        if (dry_run) {      /* 预览：回显解析后的题目字段，不分配题号不写库 */
+            if (!cJSON_AddStringToObject(entry, "status", "ok") ||
+                !attach(entry, "question", fields)) {
+                cJSON_Delete(parsed);
+                return 500;
+            }
+            continue;
+        }
+        int qid = 0;
+        if (id_next(r->db, "qdata", &qid) ||
+            question_write(r->db, qid, fields, 1, r->user->user_id, r->user->user_id, 0) != 200) {
+            cJSON_Delete(fields);
+            cJSON_Delete(parsed);
+            return 500;
+        }
+        cJSON_Delete(fields);
+        if (!cJSON_AddStringToObject(entry, "status", "ok") ||
+            !cJSON_AddNumberToObject(entry, "question_id", qid)) {
+            cJSON_Delete(parsed);
+            return 500;
+        }
+    }
+    cJSON_Delete(parsed);
+    if (!cJSON_AddNumberToObject(r->out, "imported", imported) ||
+        !cJSON_AddNumberToObject(r->out, "failed", failed))
+        return 500;
+    return dry_run ? 200 : 201;
+}
+
 static int dispatch(Request *r, const char *url, const char *method) {
     int get = !strcmp(method, "GET"), post = !strcmp(method, "POST");
     int put = !strcmp(method, "PUT"), del = !strcmp(method, "DELETE");
@@ -630,6 +707,8 @@ static int dispatch(Request *r, const char *url, const char *method) {
         return get || put ? policy_route(r, put) : 405;
     if (!strcmp(url, "/api/v1/submission-teachers")) return get ? teachers(r) : 405;
     const char *suffix = url + strlen(r->legacy ? "/api/v1/questions" : "/api/v1/submissions");
+    if (r->legacy && !strcmp(suffix, "/import"))    /* 题号前拦截：import 不是数字 id */
+        return post ? import_questions(r) : 405;
     if (r->legacy && (put || del) && role(r, "student")) return forbidden(r);
     if (!*suffix) {
         if (get) return listing(r);

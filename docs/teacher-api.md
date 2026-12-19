@@ -11,6 +11,17 @@
 - `GET /api/v1/ai/access?question_id=1`：teacher路由模式下需question_id。200仍使用`ai_access.allowed/status/expires_at`；附加teacher_id、reason_code、quota（limit/used/remaining/reset_at/timezone/scope）。可用active，不可用not_granted；缺失question_id为400。故障503，不缓存、不放行。
 - `POST /api/v1/chat`请求字段和异步202保持不变。题目归属来自存储的qdata.teacher_id，不接受客户端覆盖。学生可用当前题目所属教师的API，教师仅可调用自己的API；admin无教师API调用资格。不再叠加旧的CLI全局AI授权。
 - `GET/DELETE /api/v1/chat/{job_id}`继续仅校验登录与任务本人；教师停用后仍可查询/取消已有任务。
+- `GET /api/v1/teacher/ai-usage`：教师查看**自己** API 的使用统计（详细功能说明书 §5.8）。仅 teacher（本人聚合），student/admin 403，非 GET 405（Allow: GET）。响应：
+  ```json
+  {
+    "total_calls": 12,
+    "by_day": [{"day": "2026-12-19", "calls": 5}],
+    "by_student": [{"student_id": 3, "calls": 12}]
+  }
+  ```
+  数据来自 `teacher_ai_usage`（学生日额度的净扣减，已释放的预扣不计），不建新表；
+  `by_day` 按 Asia/Shanghai 自然日升序，`by_student` 按调用数降序、同数按 student_id 升序；
+  净额为 0 的行不出现。教师本人调用不扣学生额度，因此不计入本统计。
 
 禁用教师账号或撤销其教师角色后，既有题目保留归属。在 teacher 路由模式下，该教师的配置不能用于新任务或追问。已接受的任务仍按当前登录状态和任务所有权查询或取消。恢复教师身份后继续按原有配置、启用状态及配额校验。平台授权模式仍使用独立的 CLI 授权。
 

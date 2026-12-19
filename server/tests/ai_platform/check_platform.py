@@ -148,6 +148,14 @@ def main():
             status, created = request(base, '/api/v1/questions', 'POST', question, teacher)
             assert status == 201, created
             qid = created['question']['id']
+            imported_text='## 来自批量导入的计算题：8 + 9 = ?\n答案：17\n解析：相加\n知识点：加法'
+            preview={'format':'markdown','text':imported_text,'dry_run':True}
+            status,parsed=request(base,'/api/v1/questions/import','POST',preview,teacher)
+            assert status==200 and parsed['imported']==1,parsed
+            status,imported=request(base,'/api/v1/questions/import','POST',{**preview,'dry_run':False},teacher)
+            assert status==201 and imported['imported']==1,imported
+            imported_id=imported['results'][0]['question_id']
+            assert request(base,'/api/v1/questions/import','POST',preview,student)[0]==403
             other={'username':'other_teacher','password':'otherteacher123','confirm_password':'otherteacher123','role':'teacher','name':'Other'}
             assert request(base,'/api/v1/admin/users','POST',other,admin)[0]==201
             status, other_login=request(base,'/api/v1/auth/login','POST',{'username':'other_teacher','password':'otherteacher123'})
@@ -285,6 +293,10 @@ def main():
             assert status == 202, queued
             redis_proc = spawn([redis_binary, '--port', str(rp), '--bind', '127.0.0.1', '--dir', temp, '--appendonly', 'yes', '--appendfsync', 'always', '--save', ''], name='redis-restart')
             assert completed(queued)['status'] == 'succeeded'
+            imported_access=request(base,f'/api/v1/ai/access?question_id={imported_id}',token=student)
+            assert imported_access[0]==200 and imported_access[1]['teacher_id']==teacher_id,imported_access
+            status,imported_job=request(base,'/api/v1/chat','POST',{'question_id':imported_id,'message':'解释导入题目'},student)
+            assert status==202 and completed(imported_job)['status']=='succeeded'
             # Cost selection uses B2 before model execution, then durable finalization.
             assert request(base, '/api/v1/teacher/ai-config', 'PUT', {}, teacher)[0] == 200
             status, cost_job = submit('按预算选模')
@@ -304,6 +316,15 @@ def main():
             assert sql('SELECT provider_started FROM ai_jobs WHERE id=?',(denied['job_id'],))[0][0] == 0
             assert sum(r[0] for r in sql('SELECT used FROM teacher_ai_usage')) == used_before
             assert request(base, '/api/v1/teacher/ai-config', 'PUT', {'model':'teacher-model'}, teacher)[0] == 200
+            # Main's net usage reporting agrees with transactional Streams debit/refund.
+            net=sum(row[0] for row in sql('SELECT used FROM teacher_ai_usage WHERE teacher_id=?',(teacher_id,)))
+            status,mine=request(base,'/api/v1/teacher/ai-usage',token=teacher)
+            assert status==200 and mine['total_calls']==net,mine
+            status,stats=request(second,'/api/v1/admin/usage-stats',token=admin)
+            assert status==200 and stats['total_calls']==net,stats
+            assert request(base,'/api/v1/teacher/ai-usage',token=other_token)[1]['total_calls']==0
+            assert request(base,'/api/v1/teacher/ai-usage',token=student)[0]==403
+            assert request(base,'/api/v1/admin/usage-stats',token=teacher)[0]==403
             # Persistent alert transitions: repeated outage/backlog only emits once, then one recovery.
             for path in ['/api/v1/admin/health-stats', '/api/v1/admin/platform-config', '/api/v1/admin/moderation-reviews']:
                 assert request(base, path, token=student)[0] == 403

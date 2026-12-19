@@ -53,7 +53,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   /* A5: 策略默认值与读写 */
   const policy = await globalThis.__API.exportPolicy(1);
   check('A5a 策略默认 allow_export/allow_answers', policy.export_policy.allow_export === true && policy.export_policy.allow_answers === true);
-  check('A5b capabilities 四格式且 ai_answer=false', Array.isArray(policy.capabilities.formats) && policy.capabilities.formats.length === 4 && policy.capabilities.ai_answer === false);
+  check('A5b capabilities 四格式且 ai_answer=true（E1 已接入）', Array.isArray(policy.capabilities.formats) && policy.capabilities.formats.length === 4 && policy.capabilities.ai_answer === true);
 
   const updated = await globalThis.__API.updateExportPolicy(1, { allow_export: false });
   check('A5c PUT 部分更新（仅 allow_export）', updated.export_policy.allow_export === false && updated.export_policy.allow_answers === true);
@@ -134,8 +134,8 @@ async function partB() {
     exams: () => Promise.resolve({ exams: [] }),
     examDetail: (id) => Promise.resolve({ id: Number(id), name: '期中卷', description: '', status: 'active', teacher_id: 2, questions: [] }),
     exportExam: (id, format, opts) => { exportCall = { id, format, opts }; return Promise.resolve({ blob: new Blob(['x']), filename: 'exam-' + id + '.md' }); },
-    exportPolicy: (id) => { policyCall = id; return Promise.resolve({ export_policy: { allow_export: true, allow_answers: true }, capabilities: { formats: ['pdf', 'markdown', 'latex', 'docx'], ai_answer: false } }); },
-    updateExportPolicy: (id, payload) => { putPolicy = { id, payload }; return Promise.resolve({ export_policy: payload, capabilities: { formats: [], ai_answer: false } }); }
+    exportPolicy: (id) => { policyCall = id; return Promise.resolve({ export_policy: { allow_export: true, allow_answers: true }, capabilities: { formats: ['pdf', 'markdown', 'latex', 'docx'], ai_answer: true } }); },
+    updateExportPolicy: (id, payload) => { putPolicy = { id, payload }; return Promise.resolve({ export_policy: payload, capabilities: { formats: [], ai_answer: true } }); }
   };
   globalThis.ChatPage = { show() {}, resetConversations() {} };
   globalThis.AuthPage = { show() {} };
@@ -171,9 +171,11 @@ async function partB() {
   el('examExportFormat').value = 'pdf';
   el('examExportOptions').checked = true;
   el('examExportAnswers').checked = false;
+  el('examExportAI').checked = true; /* E1：AI 解答开关（批次 3） */
   await VP.export();
   check('B3a 导出调用 API.exportExam(1, pdf)', exportCall && exportCall.id === 1 && exportCall.format === 'pdf', JSON.stringify(exportCall));
   check('B3b 开关传参正确（answers=false）', exportCall.opts.answers === false, JSON.stringify(exportCall.opts));
+  check('B3b2 AI 解答开关传参（ai=true）', exportCall.opts.ai === true, JSON.stringify(exportCall.opts));
   check('B3c 触发浏览器下载', downloads.length === 1, 'downloads=' + downloads.length);
   check('B3d 成功提示含文件名', /exam-1\.pdf/.test(el('examExportMsg').textContent) || /exam-1\.md/.test(el('examExportMsg').textContent), el('examExportMsg').textContent);
 

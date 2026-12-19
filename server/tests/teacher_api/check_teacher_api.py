@@ -172,6 +172,32 @@ console.log('frontend teacher API client passed');
             # 另一教师尚有额度，篡改密文必须拒绝且不退回平台Key。
             with connection() as c: c.execute('UPDATE teacher_ai_credentials SET secret=randomblob(length(secret)) WHERE teacher_id=?',(second_id,))
             expect(base,'/api/v1/chat',503,'POST',{'question_id':102,'message':'test'},student,'AI_CREDENTIALS_UNAVAILABLE')
+            # AI 用量统计（§5.8/§7.2）：教师本人聚合、角色隔离、管理员全局视图。
+            # 此时净扣减：teacher(2)=student 2 次+student_b 1 次；second=student 1 次；教师自用不计。
+            from datetime import datetime, timezone, timedelta
+            today=datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
+            student_id=expect(base,'/api/v1/auth/me',200,token=student)[0]['user']['id']
+            student_b_id=expect(base,'/api/v1/auth/me',200,token=student_b)[0]['user']['id']
+            usage_path='/api/v1/teacher/ai-usage'
+            expect(base,usage_path,401)
+            expect(base,usage_path,403,token=student,code='TEACHER_REQUIRED')
+            expect(base,usage_path,403,token=admin,code='TEACHER_REQUIRED')
+            expect(base,usage_path,405,'POST',{'x':1},teacher)
+            mine=expect(base,usage_path,200,token=teacher)[0]
+            assert mine=={'total_calls':3,'by_day':[{'day':today,'calls':3}],
+                          'by_student':[{'student_id':student_id,'calls':2},
+                                        {'student_id':student_b_id,'calls':1}]},mine
+            other=expect(base,usage_path,200,token=second)[0]
+            assert other=={'total_calls':1,'by_day':[{'day':today,'calls':1}],
+                           'by_student':[{'student_id':student_id,'calls':1}]},other
+            stats_path='/api/v1/admin/usage-stats'
+            expect(base,stats_path,401)
+            expect(base,stats_path,403,token=teacher)
+            expect(base,stats_path,403,token=student)
+            expect(base,stats_path,405,'POST',{'x':1},admin)
+            stats=expect(base,stats_path,200,token=admin)[0]
+            assert stats=={'total_calls':4,'teachers':2,'by_day':[{'day':today,'calls':4}],
+                           'by_teacher':[{'teacher_id':2,'calls':3},{'teacher_id':second_id,'calls':1}]},stats
             pi.terminate(); pi.wait(timeout=5)
             expect(base,'/api/v1/chat',503,'POST',{'question_id':101,'message':'test'},student_b,'AI_SERVICE_UNAVAILABLE')
             assert expect(base,'/api/v1/ai/access?question_id=101',200,token=student_b)[0]['quota']['remaining']==0
@@ -184,4 +210,4 @@ console.log('frontend teacher API client passed');
                 child.terminate()
                 try: child.wait(timeout=5)
                 except subprocess.TimeoutExpired: child.kill(); child.wait()
-print('PASS: teacher注册即管理、学生/admin拒绝、单配置替换/启停/隔离、密文存储、题目归属路由、并发额度/明确拒绝退次/重启保留、跨用户任务与日志不泄密')
+print('PASS: teacher注册即管理、学生/admin拒绝、单配置替换/启停/隔离、密文存储、题目归属路由、并发额度/明确拒绝退次/重启保留、跨用户任务与日志不泄密、用量统计聚合与角色隔离')
