@@ -201,6 +201,17 @@ try:
     )
     question_ids.extend([q1, q2])
 
+    # E1（契约 §8.1）：q1 直写授权 AI 解答副本（qdata/{qid}/ai_answer）
+    db_path = os.getenv("DATABASE_PATH")
+    assert db_path, "AI 解答测试需要 DATABASE_PATH"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO qdata (key_name, value_name, value) "
+            "VALUES (?, 'ai_answer', ?)",
+            (str(q1), '{"answer":"官方 AI 解答：移项得 2x = 8","publisher":"admin:1","version":1}'),
+        )
+        conn.commit()
+
     exam_id = create_exam(
         admin_token,
         "导出测试卷",
@@ -239,7 +250,7 @@ try:
     assert status == 200
     assert body["export_policy"] == {"allow_export": True, "allow_answers": True}
     assert body["capabilities"]["formats"] == ["pdf", "markdown", "latex", "docx"]
-    assert body["capabilities"]["ai_answer"] is False
+    assert body["capabilities"]["ai_answer"] is True
 
     # 可见性：student 可读 active，teacher 读他人卷 404
     status, body, _ = json_request(
@@ -267,6 +278,7 @@ try:
     assert "**解析：两边减去 3 得到 2x = 8。**" in text
     assert "**答案：参考答案二**" in text
     assert "**解析：解析二**" in text
+    assert "AI 解答：" not in text  # 默认 ai=0：即使有授权副本也不输出
 
     # 独立开关
     status, _, data = export_request(
@@ -326,12 +338,12 @@ try:
         400,
         "EXPORT_INVALID_REQUEST",
     )
-    expect_error(
-        "/api/v1/exams/" + str(exam_id) + "/export/markdown?ai=1",
-        admin_token,
-        400,
-        "EXPORT_OPTION_UNSUPPORTED",
-    )
+    # ai=1（E1）：授权副本渲染 + 缺失题占位（v1.1 起不再 400 EXPORT_OPTION_UNSUPPORTED）
+    status, _, data = export_request(exam_id, "markdown", admin_token, "?ai=1")
+    assert status == 200
+    text = data.decode("utf-8")
+    assert "AI 解答：官方 AI 解答：移项得 2x = 8" in text
+    assert "AI 解答：（暂无已授权的 AI 解答）" in text
     expect_error(
         "/api/v1/exams/" + str(exam_id) + "/export/markdown/extra",
         admin_token,
@@ -399,6 +411,16 @@ try:
     assert status == 200
     text = data.decode("utf-8")
     assert "**答案：B**" in text and "**解析：两边减去 3 得到 2x = 8。**" in text
+
+    # E1（§8.2）：非归属方 AI 解答与答案/解析同被静默剥离；admin（归属方）不受影响
+    status, _, data = export_request(exam_id, "markdown", student_token, "?ai=1")
+    assert status == 200
+    text = data.decode("utf-8")
+    assert "AI 解答：" not in text and "官方 AI 解答" not in text
+    status, _, data = export_request(exam_id, "markdown", admin_token, "?ai=1")
+    assert status == 200
+    text = data.decode("utf-8")
+    assert "AI 解答：官方 AI 解答：移项得 2x = 8" in text
 
     # 策略请求体校验
     for payload in (

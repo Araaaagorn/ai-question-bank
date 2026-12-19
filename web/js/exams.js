@@ -163,7 +163,8 @@ const ExamViewPage = (() => {
       const result = await API.exportExam(currentId, $('examExportFormat').value, {
         options: $('examExportOptions').checked,
         answers: $('examExportAnswers').checked,
-        analysis: $('examExportAnalysis').checked
+        analysis: $('examExportAnalysis').checked,
+        ai: $('examExportAI').checked /* E1：AI 解答（默认关，docs/export.md §3.1） */
       });
       /* 触发浏览器下载（fetch 携带 token，不能用 <a href> 直链） */
       const url = window.URL.createObjectURL(result.blob);
