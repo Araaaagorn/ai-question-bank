@@ -95,6 +95,49 @@
 `student` 默认 `status=pending`，指定目标教师并满足自动通过条件则为 `active`。`teacher`/`admin` 提交的题目 `status=active`。
 失败：`400` 请求体缺失/JSON 非法/字段校验失败；`401` 未登录；`500` 存储失败。
 
+### POST /api/v1/questions/import（teacher/admin，批量导入）
+
+从结构化文本批量导入题目，自动拆分为多题并逐题校验入库（详细功能说明书 §5.5，方案 A）。
+`student` 返回 403。
+
+请求体（仅允许 `format`/`text`/`dry_run` 三个字段）：
+
+```json
+{
+  "format": "markdown",
+  "text": "## 1. 1+1=?\nA. 1\nB. 2\n**答案：B**\n**解析：基础加法。**\n**知识点：加法，口算**",
+  "dry_run": false
+}
+```
+
+- `format`：`markdown` 或 `text`（纯文本）；`latex`/Word/PDF/图片为后续迭代，当前返回 400。
+- `text`：必填非空的多题文本。
+- `dry_run`：可选，默认 `false`。`true` 时只解析+校验、不写库。
+
+**文本语法**（两种格式通用；`markdown` 额外识别标题分题）：
+
+- 分题：markdown 全文存在标题行（`#`~`######` 开头 + 空格）时，每个标题开始一道新题，
+  标题文字计入题干首行，标题之前的内容忽略；否则以空行分题。`text` 格式始终按空行分题。
+- 选项行：`A. 文本` / `A、文本` / `A．文本`（label 为 A–Z）。存在选项即为 `single_choice`，
+  否则为 `short_answer`。
+- 标记行（独占一行，允许 `**` 加粗包裹）：`答案：X` 或 `【答案】X`；`解析：…`/`【解析】…`；
+  `知识点：a，b`/`【知识点】…`（分隔符：`，` `、` `,` `；` `;` 空格）。
+  单选题答案取答案文本中首个 A–Z 字母。`难度：…`/`【难度】…` 当前无对应字段，忽略。
+- 其余非空行并入题干，换行保留。
+
+**逐题隔离**：单题校验失败不影响其他题，失败项在 `results` 中给出原因（复用题目 CRUD
+校验规则）。单次最多 500 题。
+
+响应：
+
+- `dry_run=false` → `201`（含部分失败）：
+  `{"imported":4,"failed":1,"results":[{"index":1,"status":"ok","question_id":9},{"index":2,"status":"error","reason":"answer 为必填非空字段"}]}`。
+  入库题 `teacher_id` 为导入者，`status=active`，`index` 从 1 起按文中顺序编号。
+- `dry_run=true` → `200`，附加 `"dry_run":true`；`ok` 项带 `"question"`（解析后的题目字段，
+  无 id）而无 `question_id`；`imported` 为拟导入数，题库不变。
+- 失败：`400` 字段缺失/非法、format 不支持、未解析到任何题目、超过 500 题；
+  `401` 未登录；`403` 学生；`500` 存储失败（整批回滚，不产生半截导入）。
+
 ### PUT /api/v1/questions/{id}（teacher/admin，修改）
 
 部分更新：请求体中出现的字段覆盖旧值，未提供的字段保留；`id` 不可修改。
@@ -147,6 +190,7 @@ id 必须是正的十进制整数。客户端先登录，再 GET 列表，点击
 - `server/include/kv_store.h`：kv_store 查询接口和返回约定。
 - `server/src/routes.c`：严格匹配路由、有效会话校验、id 校验和 HTTP 状态映射，`handle_questions` 委托 `submissions.c` 统一控制事务。
 - `server/src/questions.c` 读写题目字段与整数版本，`submission_schema.c` 迁移旧稿和建索引。
+- `server/src/question_import.c`：批量导入的文本解析器（markdown/纯文本 → 题目字段对象），校验与入库复用 `question_prepare`/`question_write`；`submissions.c` 的 `import_questions` 负责 HTTP 边界与逐题隔离。
 - `server/include/routes.h`：更新路由说明，沿用现有 route_dispatch 签名。
 - `server/src/db.c`：启动时通过 `db_seed_questions` 将 5 道固定题 seed 到 kv_store。
 - 现有 auth 模块负责会话；本模块没有重写认证、前端或 AI 模块。
@@ -183,6 +227,7 @@ HTTP 回归使用 Python 3 标准库（Ubuntu 与 ubuntu-latest 已提供），�
 | questions/case_9.sh | student 新增进待审、不能改删/审核；teacher 直接生效 |
 | questions/case_unit_submissions.sh | 独立双实例、审核竞争、事务回滚、版本保护、重启迁移与策略 |
 | questions/case_10.sh | 学生提交进待审队列；教师审核通过/拒绝；列表/详情状态过滤、越权收口与清理 |
+| questions/case_11.sh | 批量导入：dry_run 不写库、标题/空行分题、标记与选项解析、部分失败隔离、401/403/405/400、自清理 |
 
 ## 联调交接与剩余人工验收
 

@@ -445,5 +445,147 @@ elif mode == "review":
         assert status == 200
     assert len(list_questions(admin)) == len(baseline)
     print("PASS: 提交/审核各阶段在列表与详情的可见性、越权收口正确")
+elif mode == "import":
+    teacher = login("teacher")
+    student = login("student")
+    baseline = list_questions(teacher)
+    created = []
+
+    # 标题分题 markdown：5 题，混用 **加粗**/【】/裸词标记、A./A、分隔、多分隔符知识点、忽略难度
+    five = """## 1. 导入单选：2 + 2 = ?
+A. 3
+B. 4
+C. 5
+D. 6
+**答案：B**
+**解析：基础加法运算。**
+**知识点：加法，口算**
+**难度：简单**
+
+## 2. 导入单选：3 × 3 = ?
+A、6
+B、7
+C、9
+D、12
+【答案】C
+
+## 3. 导入简答：水的化学式是什么？
+答案：H2O
+解析：两个氢原子和一个氧原子。
+知识点：化学式
+
+## 4. 导入单选：光在真空中的速度约为？
+A. 3×10^8 m/s
+B. 3×10^6 m/s
+答案：A
+
+## 5. 导入简答：简述牛顿第一定律。
+【答案】物体在不受外力时保持静止或匀速直线运动状态
+【解析】惯性定律。
+【知识点】力学；牛顿定律"""
+
+    def do_import(payload, token=teacher):
+        return request("/api/v1/questions/import", token, method="POST", data=payload)
+
+    # ── dry_run：只解析校验不写库 ──
+    status, body, _ = do_import({"format": "markdown", "text": five, "dry_run": True})
+    assert status == 200, (status, body)
+    assert body["dry_run"] is True and body["imported"] == 5 and body["failed"] == 0
+    assert len(body["results"]) == 5
+    for i, entry in enumerate(body["results"], 1):
+        assert entry["index"] == i and entry["status"] == "ok"
+        assert "question_id" not in entry
+        check_question_fields = set(entry["question"]) == {
+            "content", "type", "answer", "analysis", "options", "knowledge_points"}
+        assert check_question_fields, entry
+    first = body["results"][0]["question"]
+    assert first["content"] == "1. 导入单选：2 + 2 = ?"
+    assert first["type"] == "single_choice" and first["answer"] == "B"
+    assert len(first["options"]) == 4 and first["options"][1] == {"label": "B", "text": "4"}
+    assert first["knowledge_points"] == ["加法", "口算"]
+    assert "难度" not in first["content"]
+    second = body["results"][1]["question"]
+    assert second["answer"] == "C" and second["analysis"] == ""
+    assert second["options"][0] == {"label": "A", "text": "6"}
+    fifth = body["results"][4]["question"]
+    assert fifth["type"] == "short_answer" and fifth["options"] == []
+    assert fifth["knowledge_points"] == ["力学", "牛顿定律"]
+    assert len(list_questions(teacher)) == len(baseline), "dry_run 不应写库"
+
+    try:
+        # ── 真实导入（dry_run 缺省=false）→ 201 ──
+        status, body, _ = do_import({"format": "markdown", "text": five})
+        assert status == 201, (status, body)
+        assert "dry_run" not in body
+        assert body["imported"] == 5 and body["failed"] == 0
+        ids = [entry["question_id"] for entry in body["results"]]
+        assert len(set(ids)) == 5 and all(isinstance(i, int) and i > 0 for i in ids)
+        assert all(entry["status"] == "ok" for entry in body["results"])
+        created.extend(ids)
+        after = list_questions(teacher)
+        assert len(after) == len(baseline) + 5
+        by_id = {q["id"]: q for q in after}
+        for qid in ids:
+            assert by_id[qid]["status"] == "active"
+        # 完整结构校验跑带知识点的题（2/4 题无知识点标记，空数组合法）
+        for i in (0, 2, 4):
+            check_question(by_id[ids[i]])
+        assert by_id[ids[0]]["content"] == "1. 导入单选：2 + 2 = ?"
+        assert by_id[ids[1]]["knowledge_points"] == []
+        assert by_id[ids[4]]["knowledge_points"] == ["力学", "牛顿定律"]
+
+        # ── 部分失败隔离：第 3 题缺答案，其余 4 题入库 ──
+        partial = five.replace("答案：H2O\n", "")
+        status, body, _ = do_import({"format": "markdown", "text": partial})
+        assert status == 201, (status, body)
+        assert body["imported"] == 4 and body["failed"] == 1
+        bad = body["results"][2]
+        assert bad["index"] == 3 and bad["status"] == "error"
+        assert "answer" in bad["reason"]
+        good = [e["question_id"] for e in body["results"] if e["status"] == "ok"]
+        assert len(good) == 4
+        created.extend(good)
+
+        # ── 空行分题（无标题 markdown）与 text 格式 ──
+        blank_mode = "简答甲：1+0=？\n答案：1\n\n简答乙：2+0=？\n答案：2"
+        status, body, _ = do_import({"format": "markdown", "text": blank_mode})
+        assert status == 201 and body["imported"] == 2, (status, body)
+        created.extend(e["question_id"] for e in body["results"])
+        status, body, _ = do_import({"format": "text",
+                                     "text": "简答丙：0+1=？\n【答案】1"})
+        assert status == 201 and body["imported"] == 1, (status, body)
+        created.extend(e["question_id"] for e in body["results"])
+
+        # ── 权限与方法 ──
+        status, body, _ = do_import({"format": "markdown", "text": five}, token=student)
+        assert status == 403, status
+        status, body, _ = do_import({"format": "markdown", "text": five}, token=None)
+        assert status == 401, status
+        status, body, headers = request("/api/v1/questions/import", teacher, method="GET")
+        assert status == 405, status
+
+        # ── 请求级 400：字段缺失/非法、格式不支持、空文本、解析为空 ──
+        bad_payloads = [
+            {"text": five},                                     # 缺 format
+            {"format": "markdown"},                             # 缺 text
+            {"format": "word", "text": five},                   # format 不支持
+            {"format": "latex", "text": five},                  # latex 为后续迭代
+            {"format": "markdown", "text": ""},                 # 空 text
+            {"format": "markdown", "text": "  \n \n\t "},       # 全空白，解析为零题
+            {"format": "markdown", "text": five, "extra": 1},   # 未允许字段
+            {"format": "markdown", "text": five, "dry_run": "yes"},  # dry_run 非布尔
+            {"format": 1, "text": five},                        # format 非字符串
+        ]
+        for payload in bad_payloads:
+            status, body, _ = do_import(payload)
+            assert status == 400, (status, payload)
+        assert len(list_questions(teacher)) == len(baseline) + len(created), "400 不应写库"
+    finally:
+        for qid in created:
+            status, _, _ = request("/api/v1/questions/" + str(qid), teacher, method="DELETE")
+            assert status == 200, qid
+    assert len(list_questions(teacher)) == len(baseline)
+    print("PASS: dry_run 不写库；标题/空行分题；标记与选项解析；部分失败隔离；"
+          "权限 401/403/405；请求级 400；用例自清理")
 else:
     raise ValueError(mode)
