@@ -318,7 +318,9 @@ done:
  * 数据为 teacher_ai_usage 净扣减：已释放预扣不计，净额为 0 的分组不出现；
  * day 与配额同口径（Asia/Shanghai 自然日的纪元日），响应转为 YYYY-MM-DD。 */
 static int day_text(sqlite3_int64 day, char out[11]) {
-    time_t t = (time_t)(day * 86400 - 28800);
+    /* day 是东八区纪元日：day*86400 即「该上海自然日 00:00 的 UTC+8 时刻」平移到 UTC 零点，
+     * 直接按 UTC 格式化就是上海日历日期（再减 28800 会倒退一天）。 */
+    time_t t = (time_t)(day * 86400);
     struct tm utc;
     return gmtime_r(&t, &utc) && strftime(out, 11, "%Y-%m-%d", &utc) == 10 ? 0 : -1;
 }
