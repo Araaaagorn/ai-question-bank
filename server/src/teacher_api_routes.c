@@ -84,6 +84,23 @@ enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,co
         if (code && !access) return error_json(conn,teacher_api_error_status(code),code);
         return send_json(conn,200,access);
     }
+    if (!strcmp(url,"/api/v1/teacher/ai-usage")) {
+        if (strcmp(method,"GET")) {
+            /* 与 /ai/access 一致：独立 Allow 头以保持用量查询只读。 */
+            const char *json="{\"error\":\"请求方法不支持\",\"code\":\"METHOD_NOT_ALLOWED\"}";
+            struct MHD_Response *response=MHD_create_response_from_buffer(strlen(json),(void *)json,MHD_RESPMEM_PERSISTENT);
+            if (!response) return MHD_NO;
+            MHD_add_response_header(response,"Allow","GET");
+            MHD_add_response_header(response,"Content-Type","application/json; charset=utf-8");
+            MHD_add_response_header(response,"Cache-Control","no-store");
+            enum MHD_Result result=MHD_queue_response(conn,405,response); MHD_destroy_response(response); return result;
+        }
+        if (strcmp(session->role,"teacher")) return error_json(conn,403,"TEACHER_REQUIRED");
+        cJSON *usage=NULL;
+        const char *error=teacher_api_usage(db,session->user_id,&usage);
+        if (error) { cJSON_Delete(usage); return error_json(conn,teacher_api_error_status(error),error); }
+        return send_json(conn,200,usage);
+    }
     if (strcmp(session->role,"teacher")) return error_json(conn,403,"TEACHER_REQUIRED");
     cJSON *value=NULL; const char *code=NULL;
     if (!strcmp(method,"GET")) code=teacher_api_metadata(cfg,db,session->user_id,&value);
