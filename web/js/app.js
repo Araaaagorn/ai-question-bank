@@ -12,8 +12,8 @@ function route() {
 
   /* 注册页只在 #register 下显示，其余路由统一隐藏 */
   $('page-register').classList.add('hidden');
-  /* 试卷三页同理，只在对应路由下显示 */
-  ['page-exams', 'page-exam', 'page-exam-form'].forEach((id) => {
+  /* 试卷三页与批量导出页同理，只在对应路由下显示 */
+  ['page-exams', 'page-exam', 'page-exam-form', 'page-exports'].forEach((id) => {
     const el = $(id);
     if (el) el.classList.add('hidden');
   });
@@ -87,6 +87,8 @@ function route() {
     QuestionFormPage.show(id);
   } else if (hash === '#exams') {
     ExamsPage.show();
+  } else if (hash === '#exports') {
+    ExportsPage.show();
   } else if (hash.startsWith('#exam-form/')) {
     ExamFormPage.show(hash.split('/').slice(1).join('/'));
   } else if (hash.startsWith('#exam/')) {
@@ -143,6 +145,14 @@ window.app = {
   /* ── 试卷 ── */
   openExams() {
     navigate('#exams');
+  },
+
+  openExports() {
+    navigate('#exports');
+  },
+
+  reloadExports() {
+    ExportsPage.load();
   },
 
   reloadExams() {

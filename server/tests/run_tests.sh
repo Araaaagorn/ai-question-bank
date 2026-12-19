@@ -108,6 +108,7 @@ COMPILE_RULES=(
     "kv_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/kv/case_unit.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lm -o ${AQB_TEST_BIN_DIR}/kv_unit"
     "exams_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/exams/case_unit.c src/exams.c src/ids.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/exams_unit"
     "export_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/export/case_unit.c src/export.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lm -o ${AQB_TEST_BIN_DIR}/export_unit"
+    "export_job_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra tests/export/case_job_unit.c src/export_job.c src/export.c src/exams.c src/ids.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lcrypto -lm -o ${AQB_TEST_BIN_DIR}/export_job_unit"
     "concurrency_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/concurrency/case_unit.c src/db.c src/password.c src/ids.c src/exams.c src/teacher_api.c src/kv_store.c src/auth.c src/session_store.c third_party/cJSON.c -lsqlite3 -lcrypto -l:libargon2.so.1 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/concurrency_unit"
 )
 
