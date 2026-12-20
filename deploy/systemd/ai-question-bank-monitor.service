@@ -1,0 +1,22 @@
+[Unit]
+Description=AI question bank instance monitoring and alert delivery
+After=network.target
+
+[Service]
+Type=simple
+User=aiqb
+WorkingDirectory=/opt/ai-question-bank
+EnvironmentFile=/etc/ai-question-bank/operations.env
+ExecStart=/usr/bin/python3 scripts/ai_monitor.py --instances /etc/ai-question-bank/instances.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=ai-question-bank-monitor
+Environment=AI_MONITOR_STATE_DB=/var/lib/ai-question-bank-monitor/state.sqlite3
+ReadWritePaths=/var/lib/ai-question-bank-monitor
+
+[Install]
+WantedBy=multi-user.target

@@ -18,6 +18,8 @@
       <a class="btn btn-sm btn-secondary hidden" id="mySubmissionsNavBtn" href="#submissions">我的投稿</a>
       <a class="btn btn-sm btn-secondary hidden" id="reviewNavBtn" href="#review">审核</a>
       <button class="btn btn-sm hidden" id="teacherApiNavBtn" onclick="app.openTeacherApi()">AI 配置</button>
+      <a class="btn btn-sm hidden" id="aiPlatformNavBtn" href="#ai-settings">AI 参数与查重</a>
+      <a class="btn btn-sm hidden" id="aiAdminNavBtn" href="#ai-admin">AI 运维与复核</a>
       <a class="btn btn-sm hidden" id="adminUsersNavBtn" href="#admin-users">用户管理</a>
       <a class="btn btn-sm hidden" id="auditLogsNavBtn" href="#audit-logs">审计日志</a>
       <a class="btn btn-sm" id="profileNavBtn" href="#profile">账号设置</a>
@@ -716,6 +718,38 @@
         </div>
       </section>
     </div>
+
+  <div id="page-ai-platform" class="page hidden">
+    <p id="aiPlatformMessage" role="status"></p>
+    <section id="aiTeacherSettings" class="card">
+      <h2>AI 参数与查重</h2>
+      <p>题目覆盖教师默认值，教师覆盖平台默认值。空白继承上级；题目或教师关闭时不能解答。</p>
+      <label>题号（留空配置教师默认值）<input id="aiConfigQuestion" type="number" min="1"></label>
+      <button class="btn" type="button" onclick="AiPlatformPage.loadSettings()">加载配置</button>
+      <form onsubmit="AiPlatformPage.saveSettings(event)">
+        <label>模型<input id="aiConfigModel" maxlength="128"></label>
+        <label>供应商标识<input id="aiConfigProvider" maxlength="128" placeholder="例如 deepseek"></label>
+        <label>温度<input id="aiConfigTemperature" type="number" min="0" max="2" step="0.1"></label>
+        <label>最大输出<input id="aiConfigTokens" type="number" min="32" max="8192" step="1"></label>
+        <label>可信模板标识<input id="aiConfigTemplate" maxlength="128" placeholder="例如 teaching"></label>
+        <label>AI 开关<select id="aiConfigEnabled"><option value="inherit">继承</option><option value="true">启用</option><option value="false">关闭</option></select></label>
+        <button id="aiConfigSave" class="btn btn-primary" type="submit">保存参数</button>
+      </form>
+      <form onsubmit="AiPlatformPage.saveDuplicate(event)">
+        <label>投稿查重<select id="aiDuplicateMode"><option value="off">关闭</option><option value="warn">提醒后可确认</option><option value="forbid">禁止重复</option></select></label>
+        <button class="btn" type="submit">保存查重策略</button>
+      </form>
+    </section>
+    <section id="aiAdminPanel" class="hidden">
+      <div class="card"><h2>跨实例监控</h2><p id="aiMonitorSummary"></p><p id="aiMonitorScope"></p>
+        <table><thead><tr><th>实例</th><th>服务</th><th>状态</th><th>排队</th><th>运行</th><th>运行时长</th></tr></thead><tbody id="aiMonitorInstances"></tbody></table>
+        <p id="aiMonitorAlerts"></p>
+      </div>
+      <div class="card"><h2>内容安全复核</h2><button class="btn" onclick="AiPlatformPage.loadReviews()">刷新</button>
+        <div id="aiModerationList"></div><div id="aiModerationDetail"></div>
+      </div>
+      <div class="card"><h2>平台只读配置</h2><p>修改部署配置并重启所有实例后生效；页面不接收或返回密钥。</p><pre id="aiPlatformReadonly"></pre></div>
+    </section>
   </div>
 
   <script src="/js/api.js"></script>
@@ -733,6 +767,7 @@
   <script src="/js/accounts.js"></script>
   <script src="/js/chat.js"></script>
   <script src="/js/me.js"></script>
+  <script src="/js/ai-platform.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>

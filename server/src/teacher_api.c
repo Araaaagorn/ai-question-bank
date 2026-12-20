@@ -179,14 +179,14 @@ const char *teacher_api_save(const AppConfig *cfg, sqlite3 *db, int teacher, con
     snprintf(slot.mask,sizeof(slot.mask),"****%s",key+strlen(key)-4);
     if (crypt(cfg,teacher,&slot,plain,1)) { error=CRYPTO_UNAVAILABLE; goto done; }
     if (prepare(db,"INSERT INTO teacher_ai_credentials(teacher_id,owner_key,model,secret,masked_key,enabled,version,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,unixepoch()) ON CONFLICT(teacher_id) DO UPDATE SET owner_key=excluded.owner_key,model=excluded.model,"
+        "VALUES(?,?,?,?,?,?,?,strftime('%s','now')) ON CONFLICT(teacher_id) DO UPDATE SET owner_key=excluded.owner_key,model=excluded.model,"
         "secret=excluded.secret,masked_key=excluded.masked_key,enabled=excluded.enabled,version=excluded.version,updated_at=excluded.updated_at",&s)) goto done;
     sqlite3_bind_int(s,1,teacher); sqlite3_bind_text(s,2,slot.owner,-1,SQLITE_TRANSIENT);
     sqlite3_bind_text(s,3,slot.model,-1,SQLITE_TRANSIENT); sqlite3_bind_blob(s,4,slot.blob,slot.bytes,SQLITE_TRANSIENT);
     sqlite3_bind_text(s,5,slot.mask,-1,SQLITE_TRANSIENT); sqlite3_bind_int(s,6,enabled); sqlite3_bind_int(s,7,slot.version);
     if (sqlite3_step(s)!=SQLITE_DONE) goto done;
     sqlite3_finalize(s); s=NULL;
-    if (prepare(db,"INSERT INTO teacher_ai_audit(teacher_id,version,action,created_at) VALUES(?,?,?,unixepoch())",&s)) goto done;
+    if (prepare(db,"INSERT INTO teacher_ai_audit(teacher_id,version,action,created_at) VALUES(?,?,?,strftime('%s','now'))",&s)) goto done;
     sqlite3_bind_int(s,1,teacher); sqlite3_bind_int(s,2,slot.version);
     sqlite3_bind_text(s,3,enabled ? "configure_or_enable" : "disable",-1,SQLITE_STATIC);
     if (sqlite3_step(s)!=SQLITE_DONE) goto done;
@@ -237,16 +237,15 @@ static cJSON *access_json(const AppConfig *cfg,int teacher,int student,int used,
     if (!ok) { cJSON_Delete(root); return NULL; }
     return root;
 }
-const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
+const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access) {
     memset(execution,0,sizeof(*execution)); *access=NULL;
+    if (sqlite3_get_autocommit(db)) return UNAVAILABLE;
     if (cfg->ai_student_daily_limit<1 || cfg->ai_student_daily_limit>10000) return UNAVAILABLE;
     sqlite3_stmt *s=NULL; const char *error=UNAVAILABLE;
     char actor[1024],owner[1024]; Slot slot; int teacher=0,used=0;
     time_t now=time(NULL); if (now<0) return UNAVAILABLE;
     sqlite3_int64 day=((sqlite3_int64)now+28800)/86400;
-    pthread_mutex_lock(&g_teacher_txn_lock);
-    if (run(db,"BEGIN IMMEDIATE")) { pthread_mutex_unlock(&g_teacher_txn_lock); return UNAVAILABLE; }
     if (identity(db,user,role,actor)) goto done;
     if (prepare(db,"SELECT value FROM qdata WHERE key_name=CAST(? AS TEXT) AND value_name='teacher_id'",&s)) goto done;
     sqlite3_bind_int(s,1,question);
@@ -263,12 +262,12 @@ const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, con
     if (slot.exists && strcmp(slot.owner,owner)) goto done;
     if (usage(db,user,teacher,day,&used)) goto done;
     error=!slot.exists ? "AI_API_NOT_CONFIGURED" : !slot.enabled ? "AI_API_DISABLED" : NULL;
-    if (!error && !strcmp(role,"student") && used>=cfg->ai_student_daily_limit) error="AI_QUOTA_EXCEEDED";
+    if (!error && charge>=0 && !strcmp(role,"student") && used>=cfg->ai_student_daily_limit) error="AI_QUOTA_EXCEEDED";
     if (error) { *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,error); goto done; }
     if (crypt(cfg,teacher,&slot,execution->api_key,0)) { error=CRYPTO_UNAVAILABLE; goto done; }
     execution->teacher_id=teacher; execution->version=slot.version;
     memcpy(execution->model,slot.model,strlen(slot.model)+1);
-    if (charge && !strcmp(role,"student")) {
+    if (charge>0 && !strcmp(role,"student")) {
         if (prepare(db,"INSERT INTO teacher_ai_usage(student_id,teacher_id,day,used) VALUES(?,?,?,1) "
             "ON CONFLICT(student_id,teacher_id,day) DO UPDATE SET used=used+1 WHERE used<?",&s)) { error=UNAVAILABLE; goto done; }
         sqlite3_bind_int(s,1,user); sqlite3_bind_int(s,2,teacher); sqlite3_bind_int64(s,3,day);
@@ -302,21 +301,18 @@ const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, con
     }
     *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,NULL);
     if (!*access) { error=UNAVAILABLE; goto done; }
-    if (run(db,"COMMIT")) { error=UNAVAILABLE; goto done; }
 done:
     sqlite3_finalize(s);
     if (error) {
-        run(db,"ROLLBACK"); teacher_api_clear(execution);
+        teacher_api_clear(execution);
         /* 存储/加密故障不得带出此前构造的allowed=true快照。 */
         if (teacher_api_error_status(error)>=500) { cJSON_Delete(*access); *access=NULL; }
     }
-    pthread_mutex_unlock(&g_teacher_txn_lock);
     return error;
 }
-int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
+int teacher_api_refund_in_transaction(sqlite3 *db,sqlite3_int64 id) {
     if (id<=0) return 0;
-    pthread_mutex_lock(&g_teacher_txn_lock);
-    if (run(db,"BEGIN IMMEDIATE")) { pthread_mutex_unlock(&g_teacher_txn_lock); return -1; }
+    if (sqlite3_get_autocommit(db)) return -1;
     sqlite3_stmt *s=NULL; int ok=0;
     if (prepare(db,"UPDATE teacher_ai_usage SET used=used-1 WHERE used>0 AND (student_id,teacher_id,day) IN "
         "(SELECT student_id,teacher_id,day FROM teacher_ai_charges WHERE id=? AND released=0)",&s)) goto done;
@@ -325,12 +321,44 @@ int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
     if (prepare(db,"UPDATE teacher_ai_charges SET released=1 WHERE id=? AND released=0",&s)) goto done;
     sqlite3_bind_int64(s,1,id); if (sqlite3_step(s)!=SQLITE_DONE) goto done;
     sqlite3_finalize(s); s=NULL;
-    if (run(db,"COMMIT")) goto done;
     ok=1;
 done:
-    sqlite3_finalize(s); if (!ok) run(db,"ROLLBACK");
-    pthread_mutex_unlock(&g_teacher_txn_lock);
+    sqlite3_finalize(s);
     return ok ? 0 : -1;
+}
+/* Standalone helpers always take the compatibility mutex BEFORE SQLite's write
+ * transaction. Do not infer transaction ownership from autocommit before locking:
+ * a different standalone thread may currently own a transaction on the shared DB.
+ * Queue callers have an exclusive pool connection and use the explicit _in_transaction
+ * entry points above, which neither acquire this mutex nor finish the caller's txn. */
+const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role,
+                               int question, int charge, TeacherExecution *execution, cJSON **access) {
+    memset(execution,0,sizeof(*execution)); *access=NULL;
+    pthread_mutex_lock(&g_teacher_txn_lock);
+    const char *error=UNAVAILABLE;
+    if (!run(db,"BEGIN IMMEDIATE")) {
+        error=teacher_api_resolve_in_transaction(cfg,db,user,role,question,charge,execution,access);
+        if (!error && run(db,"COMMIT")) error=UNAVAILABLE;
+        if (error) run(db,"ROLLBACK");
+    }
+    pthread_mutex_unlock(&g_teacher_txn_lock);
+    if (error) {
+        teacher_api_clear(execution);
+        if (teacher_api_error_status(error)>=500) { cJSON_Delete(*access); *access=NULL; }
+    }
+    return error;
+}
+int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
+    if (id<=0) return 0;
+    pthread_mutex_lock(&g_teacher_txn_lock);
+    int result=-1;
+    if (!run(db,"BEGIN IMMEDIATE")) {
+        result=teacher_api_refund_in_transaction(db,id);
+        if (!result && run(db,"COMMIT")) result=-1;
+        if (result) run(db,"ROLLBACK");
+    }
+    pthread_mutex_unlock(&g_teacher_txn_lock);
+    return result;
 }
 /* AI 用量只读聚合（详细功能说明书 §5.8/§7.2）：teacher>0 为该教师视图
  * （total_calls/by_day/by_student），teacher=0 为全局视图
@@ -419,6 +447,19 @@ const char *teacher_api_usage(sqlite3 *db, int teacher, cJSON **out) {
 }
 
 void teacher_api_clear(TeacherExecution *execution) { OPENSSL_cleanse(execution,sizeof(*execution)); }
+int teacher_api_verify_all(const AppConfig *cfg,sqlite3 *db) {
+    sqlite3_stmt *s=NULL;
+    if (prepare(db,"SELECT teacher_id FROM teacher_ai_credentials ORDER BY teacher_id",&s)) return -1;
+    int rc,count=0;
+    while ((rc=sqlite3_step(s))==SQLITE_ROW) {
+        int teacher=sqlite3_column_int(s,0); Slot slot; char plain[513]={0};
+        int failed=load(db,teacher,&slot) || !slot.exists || crypt(cfg,teacher,&slot,plain,0);
+        OPENSSL_cleanse(plain,sizeof(plain)); OPENSSL_cleanse(&slot,sizeof(slot));
+        if (failed) { sqlite3_finalize(s); return -1; }
+        count++;
+    }
+    sqlite3_finalize(s); return rc==SQLITE_DONE ? count : -1;
+}
 void teacher_api_clear_request(cJSON *request) {
     cJSON *execution=cJSON_GetObjectItemCaseSensitive(request,"execution");
     cJSON *key=cJSON_GetObjectItemCaseSensitive(execution,"api_key");

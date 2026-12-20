@@ -19,6 +19,9 @@
 #include "ai_access.h"
 #include "teacher_api.h"
 #include "teacher_api_routes.h"
+#include "ai_platform.h"
+#include "ai_queue.h"
+#include "ai_ops.h"
 #include <openssl/crypto.h>
 #include "auth.h"
 #include "cJSON.h"
@@ -39,13 +42,6 @@
 #include "account_routes.h"
 
 /* ── JSON 工具 ── */
-
-/* 从 JSON 对象中安全提取字符串值，返回 malloc 副本或 NULL */
-static char *json_get_string(const cJSON *root, const char *key) {
-    cJSON *item = cJSON_GetObjectItem(root, key);
-    if (item == NULL || !cJSON_IsString(item)) return NULL;
-    return strdup(item->valuestring);
-}
 
 /* 每次同步分发都建立、销毁独立上下文，绝不跨入下一次 MHD 回调。
  * 在统一 JSON 响应处采集真实 HTTP 状态，不以 MHD_YES 判断业务成功。
@@ -256,6 +252,11 @@ static enum MHD_Result handle_questions(struct MHD_Connection *conn,
             goto done;
     }
     status = submissions_handle(db, conn, &user, url, method, input, out, &code, &error);
+    if (status>=400 && cJSON_GetObjectItemCaseSensitive(out,"safety")) {
+        cJSON_AddStringToObject(out,"code",code); cJSON_AddStringToObject(out,"error",error);
+        record_response(status,NULL);
+        cJSON_Delete(input); return ai_reply(conn,status,out);
+    }
     /* 审计兼容：新题创建返回的题目 id 不在 URL 中，从响应体补齐 target_id。 */
     if (current_audit && !current_audit->target[0] && out) {
         const cJSON *question = cJSON_GetObjectItem(out, "question");
@@ -1718,6 +1719,10 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
         if (current_audit == &chat_audit) current_audit = NULL;
         return chat_method_error(conn, submit ? "POST" : "GET, DELETE");
     }
+    if (cfg->ai_streams) {
+        if (current_audit == &chat_audit) current_audit=NULL;
+        return ai_queue_public(conn,url,method,body,body_len,cfg,db,&s_info);
+    }
     char path[96] = "/internal/v1/jobs";
     char *payload = NULL;
     TeacherExecution execution={0};
@@ -1809,6 +1814,30 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
             cJSON *value = cJSON_GetObjectItemCaseSensitive(input, teaching_fields[i]);
             if (value != NULL && cJSON_AddStringToObject(request, teaching_fields[i], value->valuestring) == NULL) valid = 0;
         }
+        cJSON *parameters=NULL,*safety=NULL; const char *parameter_error=NULL;
+        int owner=0; cJSON *owner_question=NULL;
+        int owner_status=question_read(db,question_id,&owner_question,NULL,&owner); cJSON_Delete(owner_question);
+        cJSON *metadata=NULL;
+        const char *base_model=getenv("AI_MODEL"); if (!base_model || !*base_model) base_model="deepseek-flash";
+        if (teacher_mode && owner_status==200 && !teacher_api_metadata(cfg,db,owner,&metadata)) {
+            const char *m=ai_text(metadata,"model"); if (m) base_model=m;
+        }
+        int config_status=ai_parameters(db,owner,question_id,base_model,ai_text(source,"type"),&parameters,&parameter_error);
+        cJSON_Delete(metadata);
+        char *safety_input=cJSON_PrintUnformatted(input);
+        int verdict=safety_input ? ai_moderate(safety_input,"chat",&safety) : -1;
+        free(safety_input); cJSON_Delete(safety);
+        if (config_status!=200 || verdict!=0) {
+            cJSON_Delete(parameters); cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
+            return chat_error(conn,config_status!=200 ? (unsigned)config_status : verdict<0 ? 503 : 422,
+                config_status!=200 ? parameter_error : verdict<0 ? "MODERATION_UNAVAILABLE" : verdict==1 ? "CONTENT_FLAGGED" : "CONTENT_BLOCKED",
+                "AI配置或内容检查未通过");
+        }
+        if (cJSON_GetObjectItemCaseSensitive(parameters,"cost_models")) {
+            cJSON_Delete(parameters); cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
+            return chat_error(conn,503,"AI_COST_ROUTING_REQUIRES_STREAMS","成本选模须启用持久化队列");
+        }
+        if (parameters && !cJSON_AddItemToObject(request,"parameters",parameters)) { cJSON_Delete(parameters); valid=0; }
         if (valid && teacher_mode) {
             cJSON *access=NULL;
             const char *code=teacher_api_resolve(cfg,db,session->user_id,session->role,question_id,1,&execution,&access);
@@ -2157,6 +2186,14 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
                                const char *method, const char *body,
                                size_t body_len, const AppConfig *cfg,
                                sqlite3 *db /* 每请求独占连接，替换原 cfg.db（契约 §3.5） */) {
+    if (!strncmp(url,"/internal/v1/queue",18))
+        return ai_queue_internal(conn,url,method,body,body_len,cfg,db);
+    if (!strncmp(url,"/internal/v1/ops",16) || !strcmp(url,"/api/v1/admin/health-stats"))
+        return ai_ops_route(conn,url,method,body,body_len,cfg,db);
+    if (!strcmp(url,"/api/v1/admin/platform-config") || !strncmp(url,"/api/v1/admin/moderation-reviews",32) ||
+        !strcmp(url,"/api/v1/teacher/ai-config") || !strcmp(url,"/api/v1/teacher/duplicate-policy") ||
+        (!strncmp(url,"/api/v1/questions/",18) && strstr(url,"/ai-config")))
+        return ai_platform_route(conn,url,method,body,body_len,cfg,db);
     if (!strcmp(url,"/api/v1/teacher/ai-api") || !strcmp(url,"/api/v1/teacher/ai-usage") ||
         (!strcmp(url,"/api/v1/ai/access") && cfg->ai_routing_mode && !strcmp(cfg->ai_routing_mode,"teacher")))
         return teacher_api_route(conn,url,method,body,body_len,cfg,db);

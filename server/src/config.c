@@ -194,6 +194,15 @@ AppConfig config_load(void) {
         }
     }
 
+    const char *transport=env_or("AI_TRANSPORT","http");
+    cfg.ai_streams=!strcmp(transport,"streams");
+    if (cfg.ai_streams && (!cfg.ai_service_token || strlen(cfg.ai_service_token)<32 || strlen(cfg.ai_service_token)>128)) {
+        fprintf(stderr,"AI_SERVICE_TOKEN must be configured for streams\n"); exit(1);
+    }
+    if (strcmp(transport,"streams") && strcmp(transport,"http")) { fprintf(stderr,"invalid AI_TRANSPORT\n"); exit(1); }
+    cfg.ai_job_limit=env_int_range("AI_JOB_LIMIT",1024,1,100000);
+    cfg.ai_lease_seconds=env_int_range("AI_LEASE_SECONDS",60,5,600);
+    cfg.ai_master_key_id=env_or("AI_MASTER_KEY_ID","legacy-1");
     cfg.ai_proxy_concurrency = env_int_range("AI_PROXY_CONCURRENCY", 32, 1, 256);
     cfg.ai_proxy_queue_limit = env_int_range("AI_PROXY_QUEUE_LIMIT", 64, 0, 4096);
     cfg.ai_proxy_workers = env_int_range("AI_PROXY_WORKERS", 2, 1, 32);

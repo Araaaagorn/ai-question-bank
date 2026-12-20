@@ -1,0 +1,19 @@
+[Unit]
+Description=AI question bank Streams dispatcher and budget reconciliation
+After=network.target
+
+[Service]
+Type=simple
+User=aiqb
+WorkingDirectory=/opt/ai-question-bank
+EnvironmentFile=/etc/ai-question-bank/operations.env
+ExecStart=/usr/bin/python3 scripts/ai_dispatcher.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

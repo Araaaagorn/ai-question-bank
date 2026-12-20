@@ -1,3 +1,5 @@
+import { StreamWorker } from './stream-worker.js';
+import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -34,6 +36,9 @@ async function body(request: IncomingMessage): Promise<unknown> {
 
 export function createApp(config: Config) {
   const jobs = new Jobs(config);
+  const streamWorker = config.redisUrl ? new StreamWorker(config) : undefined;
+  const bootId = randomUUID();
+  streamWorker?.start();
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
@@ -41,6 +46,9 @@ export function createApp(config: Config) {
         // T2-D：多实例部署时用 instance 区分应答进程；jobs 暴露本进程队列水位。
         json(response, 200, {
           status: 'ok',
+          boot_id: bootId,
+          transport: config.redisUrl ? 'streams' : 'http',
+          worker: streamWorker?.stats(),
           service: 'pi-ai-service',
           mode: config.mock ? 'mock' : 'real',
           instance: config.instanceId,
@@ -77,7 +85,7 @@ export function createApp(config: Config) {
   });
   server.requestTimeout = 10000;
   server.headersTimeout = 10000;
-  server.on('close', () => jobs.close());
+  server.on('close', () => { jobs.close(); void streamWorker?.close(); });
   return server;
 }
 

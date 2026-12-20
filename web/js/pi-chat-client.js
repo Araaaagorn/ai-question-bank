@@ -5,13 +5,14 @@
  */
 window.PiChatClient = (() => {
   class PiChatError extends Error {
-    constructor(message, { code = 'NETWORK_ERROR', status = 0, jobId, payload } = {}) {
+    constructor(message, { code = 'NETWORK_ERROR', status = 0, jobId, payload, idempotencyKey } = {}) {
       super(message);
       this.name = 'PiChatError';
       this.code = code;
       this.status = status;
       this.jobId = jobId;
       this.payload = payload;
+      this.idempotencyKey = idempotencyKey;
       /* 供 api.js 的 withFallback 判断是否需要回退到离线演示数据 */
       this.networkError = code === 'NETWORK_ERROR';
     }
@@ -75,7 +76,7 @@ window.PiChatClient = (() => {
    * @returns {Promise<Object>} 最终任务对象（含 reply、conversation_id）
    */
   async function sendPiChat({ questionId, message, conversationId, parentNodeId, token,
-                              mode, studentAnswer,
+                              mode, studentAnswer, idempotencyKey,
                               baseUrl = '', onStatus = () => {}, signal,
                               pollMs = 800, timeoutMs = 45000 }) {
     if (!Number.isInteger(questionId) || questionId <= 0 || questionId > 2147483647 ||
@@ -108,6 +109,19 @@ window.PiChatClient = (() => {
     const timer = setTimeout(() => { localTimeout = true; controller.abort(); }, timeoutMs);
 
     const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+    if (!idempotencyKey && globalThis.crypto?.getRandomValues) {
+      const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+      bytes[6]=(bytes[6]&15)|64; bytes[8]=(bytes[8]&63)|128;
+      const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+      idempotencyKey=`${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+    }
+    if (idempotencyKey) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(idempotencyKey)) {
+        clearTimeout(timer); signal?.removeEventListener('abort',abort);
+        throw new PiChatError('幂等请求标识不合法',{code:'INVALID_REQUEST',status:400});
+      }
+      headers['Idempotency-Key']=idempotencyKey;
+    }
     const prefix = baseUrl.replace(/\/$/, '') + '/api/v1/chat';
 
     async function request(url, method = 'GET', body) {
@@ -124,7 +138,7 @@ window.PiChatClient = (() => {
           throw new PiChatError(localTimeout ? '等待解答超时' : '已取消解答',
             { code: localTimeout ? 'CLIENT_TIMEOUT' : 'CLIENT_CANCELLED', jobId });
         }
-        throw new PiChatError('网络连接失败，可以稍后查询该任务', { jobId });
+        throw new PiChatError('网络连接失败，可以稍后查询该任务', { jobId, idempotencyKey });
       }
       let result;
       try {

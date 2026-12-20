@@ -17,6 +17,7 @@
 #include "chat_executor.h"
 #include "cJSON.h"
 #include "teacher_api.h"
+#include "ai_platform.h"
 #include <openssl/crypto.h>
 
 typedef struct {
@@ -60,6 +61,7 @@ typedef struct {
     char *body;
     size_t len;
     size_t cap;
+    size_t limit;
     int too_large;
     int responded;
     int delivered;
@@ -71,6 +73,7 @@ static RequestCtx *ctx_create(void) {
     RequestCtx *ctx = calloc(1, sizeof(RequestCtx));
     if (ctx == NULL) return NULL;
     ctx->cap = 1024;
+    ctx->limit = 65536;
     ctx->body = malloc(ctx->cap);
     if (ctx->body == NULL) {
         free(ctx);
@@ -85,12 +88,13 @@ static void ctx_free(void *cls) {
     RequestCtx *ctx = (RequestCtx *)cls;
     if (ctx == NULL) return;
     chat_task_release(ctx->task);
+    if (ctx->body) OPENSSL_cleanse(ctx->body,ctx->cap);
     free(ctx->body);
     free(ctx);
 }
 
 static int ctx_append(RequestCtx *ctx, const char *data, size_t data_len) {
-    if (ctx->too_large || data_len > 65536U - ctx->len) {
+    if (ctx->too_large || data_len > ctx->limit - ctx->len) {
         ctx->too_large = 1; return 0;
     }
     size_t needed = ctx->len + data_len + 1;
@@ -133,6 +137,10 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
     if (*con_cls == NULL) {
         RequestCtx *ctx = ctx_create();
         if (ctx == NULL) return MHD_NO;
+        /* Complete tool histories may exceed the public 64KiB request limit.
+         * Only the authenticated worker completion route receives the larger cap. */
+        if (!strcmp(url,"/internal/v1/queue/complete") && ai_internal_authenticated(conn,server->cfg))
+            ctx->limit=2097152;
         *con_cls = ctx;
 
         /* 某些 MHD 版本会在首次回调时就携带 upload_data，此时直接处理 */

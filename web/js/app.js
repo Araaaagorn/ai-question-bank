@@ -9,6 +9,7 @@ function navigate(hash) {
 
 function route() {
   const hash = window.location.hash || '#login';
+  if (typeof AiPlatformPage !== 'undefined') AiPlatformPage.hide();
 
   /* 注册页只在 #register 下显示，其余路由统一隐藏 */
   $('page-register').classList.add('hidden');
@@ -61,6 +62,11 @@ function route() {
   $('mySubmissionsNavBtn').classList.toggle('hidden', user?.role !== 'student');
   $('reviewNavBtn').classList.toggle('hidden', !(user && (user.role === 'teacher' || user.role === 'admin')));
   const admin = user && user.role === 'admin';
+  if ($('aiPlatformNavBtn')) $('aiPlatformNavBtn').classList.toggle('hidden', user?.role !== 'teacher');
+  if ($('aiAdminNavBtn')) $('aiAdminNavBtn').classList.toggle('hidden', !admin);
+  if ((hash === '#ai-settings' || hash === '#ai-admin') && typeof AiPlatformPage !== 'undefined') {
+    AiPlatformPage.show(hash); return;
+  }
   $('adminUsersNavBtn').classList.toggle('hidden', !admin);
   $('auditLogsNavBtn').classList.toggle('hidden', !admin);
 

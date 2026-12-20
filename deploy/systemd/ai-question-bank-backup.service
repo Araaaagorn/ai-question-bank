@@ -1,0 +1,11 @@
+[Unit]
+Description=Consistent AI question bank SQLite backup
+
+[Service]
+Type=oneshot
+User=aiqb
+WorkingDirectory=/opt/ai-question-bank
+EnvironmentFile=/etc/ai-question-bank/backup.env
+ExecStart=/usr/bin/python3 scripts/ai_backup_daily.py
+UMask=0077
+NoNewPrivileges=true
