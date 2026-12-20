@@ -23,8 +23,8 @@ lint: ## 语法 + 语义检查（-fsyntax-only，配合 -Wall -Wextra）
 build: credential-check ## 编译生成 $(BIN)
 	$(CC) $(CFLAGS) -o $(BIN) $(SRCS) $(LDLIBS)
 
-credential-check: tools/credential_check.c src/teacher_api.c src/config.c
-	$(CC) $(CFLAGS) -o $@ tools/credential_check.c src/teacher_api.c src/config.c third_party/cJSON.c -lsqlite3 -lcrypto -lpthread -lm
+credential-check: tools/credential_check.c src/teacher_api.c src/config.c src/conversations.c
+	$(CC) $(CFLAGS) -o $@ tools/credential_check.c src/teacher_api.c src/config.c src/conversations.c third_party/cJSON.c -lsqlite3 -lcrypto -lpthread -lm
 
 test: build ## 构建 + 运行全部测试（由 run_tests.sh 管理服务生命周期）
 	bash tests/run_tests.sh --all
