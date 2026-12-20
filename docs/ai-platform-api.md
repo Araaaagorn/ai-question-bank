@@ -121,3 +121,9 @@ PiChatClient.sendPiChat支持可选idempotencyKey；浏览器提供安全随机�
 ## 与主线导入、用量统计的集成
 
 已验证main@8ff5a10：批量导入的生效题沿用teacher_id取得教师API，教师参数同样生效；GET /teacher/ai-usage与GET /admin/usage-stats沿用主线只读聚合，Streams预扣及退次后的净次数同步可见。管理员health-stats是运维指标，两种统计不互相替代。主线批量导出入口及页面保持可用。
+
+## 审查修订：轮询与上下文预算
+
+GET /chat/{job_id}为只读查询；任务接管由dispatcher维护推进。C/Pi以序列化历史JSON的UTF-8字节统一限制为1MiB，最多12次成功提问，完整工具消息不截断。超过上下文预算返回CONVERSATION_LIMIT，请新建对话；这与公开HTTP请求64KiB上限不同。大于64KiB但小于历史预算的对话仍可跨实例继续。
+
+公网nginx拒绝/internal/路径；浏览器继续只使用/api/v1，不得绕过代理调用控制端口。

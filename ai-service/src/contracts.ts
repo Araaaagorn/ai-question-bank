@@ -1,3 +1,4 @@
+export const MAX_HISTORY_BYTES = 1024 * 1024;
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 export type TeachingMode = 'solve' | 'hint' | 'review';
 export interface Question {

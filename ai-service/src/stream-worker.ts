@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Config } from './config.js';
-import { ApiError, parseSubmission, type Submission } from './contracts.js';
+import { ApiError, MAX_HISTORY_BYTES, parseSubmission, type Submission } from './contracts.js';
 import { startAgent, type AgentRun } from './agent.js';
 import { redisCommand, type Resp } from './redis.js';
 import { runConfig } from './runtime.js';
@@ -58,6 +58,8 @@ export class StreamWorker {
         { mode, ...(mode === 'hint' ? { hintLevel: Math.min(3, job.rounds + 1) } : {}) });
       this.active.add(run);
       const completion = await run.completion;
+      if (Buffer.byteLength(JSON.stringify(completion.messages),'utf8') > MAX_HISTORY_BYTES)
+        throw new ApiError(409,'CONVERSATION_LIMIT','上下文超过1MiB，请新建对话继续');
       const { messages, ...visible } = completion;
       result = { status: 'succeeded', result: visible, history: messages };
     } catch (error) {

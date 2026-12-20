@@ -123,4 +123,4 @@ python3 scripts/bench_static.py --url http://<服务器IP> --scenario rate --con
 
 ## M/O/T3-B 运维
 
-新增Redis≥6.2与Python运维进程，配置及systemd模板见 [ai-platform-delivery.md](ai-platform-delivery.md)。定时备份、主密钥分渠道保管和隔离恢复验收见 [ai-recovery-drill.md](ai-recovery-drill.md)。
+新增Redis≥6.2与Python运维进程，完整测试还需nginx（CI已安装），配置及systemd模板见 [ai-platform-delivery.md](ai-platform-delivery.md)。nginx站点明确拒绝/internal/；公网只开放代理入口，控制端口限制在本机/受信内网。定时备份、主密钥分渠道保管和隔离恢复验收见 [ai-recovery-drill.md](ai-recovery-drill.md)。

@@ -39,7 +39,7 @@ history是完整AgentMessage数组，含成对的工具调用和结果。rounds�
  "history":[]}
 ```
 
-失败complete输入status=failed及code；只接受固定白名单错误码，不反射供应商报错。lease不匹配409；相同lease重复提交终态幂等返回200，不修改已成功/取消的状态。取消者只使用用户接口，不能伪造lease。
+失败complete输入status=failed及code；只接受固定白名单错误码，不反射供应商报错。lease不匹配或运行中的租约过期409；相同lease重复提交终态幂等返回200，不修改已成功/取消的状态。取消者只使用用户接口，不能伪造lease。
 
 未开始模型的过期租约最多重派3次；已/start但无法获知结果进入failed/AI_RESULT_UNKNOWN和ai_dead_letters。该语义优先避免重复收费，不是“模型恰好一次”。B2由request_id幂等预留/结算，unknown不能按release自动退真实消耗。
 
@@ -53,3 +53,11 @@ history是完整AgentMessage数组，含成对的工具调用和结果。rounds�
 | /notified | POST | event_id、lease；接收器确认成功后记录delivered |
 
 计数必须非负。通知领取租约10秒，超时重投同一event_id；本地接收器和生产Webhook均须幂等。不要使用响应中的lease作为外部用户身份。事件只含固定规则与实例标识。
+
+## 事务、维护与容量约定
+
+队列业务函数持有调用方的独占数据库连接和BEGIN IMMEDIATE时，仅调用teacher_api_*_in_transaction；不得等待独立教师API的全局互斥锁，也不得由这些嵌套函数提交/回滚外层事务。独立教师API调用保留兼容共享连接测试的“互斥锁→SQLite事务”顺序。
+
+过期任务扫描仅在dispatcher调用queue/outbox时执行。公共GET和budget-outbox使用只读事务；heartbeat/start/complete按lease_until独立拒绝过期租约，不依赖先执行扫描。
+
+上下文预算为1MiB的序列化JSON UTF-8字节，C提交、C完成、Pi内存会话和worker输出预检使用相同值。历史达到预算或成功轮数达到12时须新开对话。超过预算的完成不会覆盖已有历史；worker返回CONVERSATION_LIMIT终态，避免未入库结果被当作成功。

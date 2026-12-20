@@ -179,3 +179,7 @@ C标准错误日志以[ai-client]标识分类：connect_failed表示无法连接
 ## Streams与平台参数
 
 AI_REDIS_URL启用消费组；AI_CONTROL_URLS指定多个C实例。任务/上下文由C数据库保存，worker不能直接读取数据库或向Stream发送Key。参数、成本路由、B2结算和已发送请求不盲重试的边界见 [交付文档](../docs/ai-platform-delivery.md)。测试执行dist/test/*.test.js。
+
+### 上下文预算
+
+内存会话和Streams执行统一最多1MiB序列化JSON（UTF-8字节）、12轮成功提问，工具调用对不截断。worker完成前检查同一预算；超限返回CONVERSATION_LIMIT，不覆盖原成功历史。它独立于公开HTTP请求64KiB上限。

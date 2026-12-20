@@ -85,7 +85,7 @@ static int terminal(sqlite3 *db,const char *id,const char *status,const char *co
     bind_text(s,1,id); int rc=sqlite3_step(s);
     if (rc==SQLITE_ROW) { charge=sqlite3_column_int64(s,0); owner=sqlite3_column_int(s,1); }
     sqlite3_finalize(s); if (rc==SQLITE_DONE) return 0; if (rc!=SQLITE_ROW) return -1;
-    if (refund && teacher_api_refund(db,charge)) return -1;
+    if (refund && teacher_api_refund_in_transaction(db,charge)) return -1;
     if (prepare(db,&s,"UPDATE ai_jobs SET status=?,error_code=?,finished=strftime('%s','now'),latency_ms=max(0,(strftime('%s','now')-created)*1000) WHERE id=? AND status IN('queued','running')")) return -1;
     bind_text(s,1,status); if (code) bind_text(s,2,code); else sqlite3_bind_null(s,2); bind_text(s,3,id);
     if (finish(s)) return -1;
@@ -168,7 +168,7 @@ static int submit(sqlite3 *db,const AppConfig *cfg,const SessionInfo *user,const
     int teacher_mode=cfg->ai_routing_mode && !strcmp(cfg->ai_routing_mode,"teacher");
     TeacherExecution execution={0}; cJSON *access=NULL;
     if (teacher_mode) {
-        *code=teacher_api_resolve(cfg,db,user->user_id,user->role,qid,0,&execution,&access); cJSON_Delete(access); access=NULL;
+        *code=teacher_api_resolve_in_transaction(cfg,db,user->user_id,user->role,qid,0,&execution,&access); cJSON_Delete(access); access=NULL;
         if (*code) { cJSON_Delete(q); return teacher_api_error_status(*code); }
     } else {
         AiAccess grant;
@@ -192,13 +192,13 @@ static int submit(sqlite3 *db,const AppConfig *cfg,const SessionInfo *user,const
     if (requested) snprintf(conversation,sizeof(conversation),"%s",requested);
     int existing_version=0;
     if (requested) {
-        if (prepare(db,&s,"SELECT mode,active_job,rounds,length(history),credential_version,teacher FROM ai_conversations WHERE id=? AND owner=? AND question=?")) { cJSON_Delete(q); cJSON_Delete(parameters); return 503; }
+        if (prepare(db,&s,"SELECT mode,active_job,rounds,length(CAST(history AS BLOB)),credential_version,teacher FROM ai_conversations WHERE id=? AND owner=? AND question=?")) { cJSON_Delete(q); cJSON_Delete(parameters); return 503; }
         bind_text(s,1,conversation); sqlite3_bind_int(s,2,user->user_id); sqlite3_bind_int(s,3,qid); rc=sqlite3_step(s);
         status=200;
         if (rc!=SQLITE_ROW) { *code="CONVERSATION_NOT_FOUND"; status=rc==SQLITE_DONE ? 404 : 503; }
         else if (explicit_mode && strcmp(mode,(const char *)sqlite3_column_text(s,0))) { *code="CONVERSATION_MODE_MISMATCH"; status=409; }
         else if (sqlite3_column_type(s,1)!=SQLITE_NULL) { *code="CONVERSATION_BUSY"; status=409; }
-        else if (sqlite3_column_int(s,2)>=12 || sqlite3_column_int(s,3)>64000) { *code="CONVERSATION_LIMIT"; status=409; }
+        else if (sqlite3_column_int(s,2)>=12 || sqlite3_column_int64(s,3)>=AI_HISTORY_BYTES_MAX) { *code="CONVERSATION_LIMIT"; status=409; }
         else if (sqlite3_column_int(s,5)!=owner) { *code="AI_CREDENTIAL_CHANGED"; status=409; }
         if (rc==SQLITE_ROW) {
             existing_version=sqlite3_column_int(s,4);
@@ -209,7 +209,7 @@ static int submit(sqlite3 *db,const AppConfig *cfg,const SessionInfo *user,const
     }
     if ((!strcmp(mode,"review"))!=(ai_text(input,"student_answer")!=NULL)) { cJSON_Delete(q); cJSON_Delete(parameters); *code="INVALID_REQUEST"; return 400; }
     if (teacher_mode) {
-        *code=teacher_api_resolve(cfg,db,user->user_id,user->role,qid,1,&execution,&access); cJSON_Delete(access);
+        *code=teacher_api_resolve_in_transaction(cfg,db,user->user_id,user->role,qid,1,&execution,&access); cJSON_Delete(access);
         if (*code) { cJSON_Delete(q); cJSON_Delete(parameters); return teacher_api_error_status(*code); }
         if (requested && existing_version!=execution.version) { teacher_api_clear(&execution); cJSON_Delete(q); cJSON_Delete(parameters); *code="AI_CREDENTIAL_CHANGED"; return 409; }
     }
@@ -266,10 +266,9 @@ enum MHD_Result ai_queue_public(struct MHD_Connection *conn,const char *url,cons
     }
     const char *id=post ? NULL : url+strlen("/api/v1/chat/");
     if (!post && !uuid(id)) { cJSON_Delete(input); return ai_error(conn,404,"JOB_NOT_FOUND"); }
-    if (ai_sql(db,"BEGIN IMMEDIATE")) { cJSON_Delete(input); return ai_error(conn,503,"STORE_BUSY"); }
+    if (ai_sql(db,!strcmp(method,"GET") ? "BEGIN" : "BEGIN IMMEDIATE")) { cJSON_Delete(input); return ai_error(conn,503,"STORE_BUSY"); }
     SessionInfo fresh;
     if (session_lookup(db,extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")),&fresh) || fresh.user_id!=user->user_id || strcmp(fresh.role,user->role)) { status=401; code="UNAUTHORIZED"; }
-    else if (ai_queue_expire(db,cfg)) status=503;
     else if (post) status=submit(db,cfg,user,input,idem,&out,&code);
     else {
         out=view(db,id,user->user_id);
@@ -311,7 +310,7 @@ static int claim(sqlite3 *db,const AppConfig *cfg,const char *id,cJSON **out,con
     cJSON_DeleteItemFromObjectCaseSensitive(request,"platform_execution");
     const char *error=NULL;
     if (actor(db,owner,role)) error="AI_ACCESS_REVOKED";
-    else if (!platform_mode) error=teacher_api_resolve(cfg,db,owner,role,ai_number(cJSON_GetObjectItemCaseSensitive(request,"question"),"id",0),-1,&execution,&access);
+    else if (!platform_mode) error=teacher_api_resolve_in_transaction(cfg,db,owner,role,ai_number(cJSON_GetObjectItemCaseSensitive(request,"question"),"id",0),-1,&execution,&access);
     else {
         AiAccess grant; if (ai_access_get(db,owner,(sqlite3_int64)time(NULL),&grant) || grant.status!=AI_ACCESS_ACTIVE) error="AI_ACCESS_REVOKED";
     }
@@ -344,19 +343,20 @@ static int claim(sqlite3 *db,const AppConfig *cfg,const char *id,cJSON **out,con
 }
 static int completion(sqlite3 *db,const char *id,const char *lease,const cJSON *body,const char **code) {
     *code="LEASE_LOST"; sqlite3_stmt *s=NULL; int owner=0;
-    if (prepare(db,&s,"SELECT owner,status,lease,provider_started FROM ai_jobs WHERE id=?")) return 503;
+    if (prepare(db,&s,"SELECT owner,status,lease,provider_started,lease_until FROM ai_jobs WHERE id=?")) return 503;
     bind_text(s,1,id); int rc=sqlite3_step(s);
     if (rc!=SQLITE_ROW) { sqlite3_finalize(s); return 404; }
     owner=sqlite3_column_int(s,0); const char *state=(const char *)sqlite3_column_text(s,1);
     int matches=sqlite3_column_type(s,2)==SQLITE_TEXT && !strcmp(lease,(const char *)sqlite3_column_text(s,2));
     int running=!strcmp(state,"running"),started=sqlite3_column_int(s,3);
+    int expired=sqlite3_column_int64(s,4)<(sqlite3_int64)time(NULL);
     sqlite3_finalize(s);
-    if (!matches) return 409;
+    if (!matches || (running && expired)) return 409;
     if (!running) return 200; /* Retry after commit+lost response never rewrites terminal state. */
     const char *status=ai_text(body,"status");
     if (!status || (strcmp(status,"succeeded") && strcmp(status,"failed"))) { *code="INVALID_REQUEST"; return 400; }
     if (!strcmp(status,"failed")) {
-        const char *known[]={"AI_TIMEOUT","AI_UPSTREAM_ERROR","AI_OUTPUT_LIMIT","AI_CALL_LIMIT","AI_RATE_LIMITED","AI_INVALID_RESPONSE","AI_BUDGET_UNAVAILABLE","AI_BUDGET_EXCEEDED"};
+        const char *known[]={"AI_TIMEOUT","AI_UPSTREAM_ERROR","AI_OUTPUT_LIMIT","AI_CALL_LIMIT","AI_RATE_LIMITED","AI_INVALID_RESPONSE","AI_BUDGET_UNAVAILABLE","AI_BUDGET_EXCEEDED","CONVERSATION_LIMIT"};
         const char *error="AI_UPSTREAM_ERROR",*given=ai_text(body,"code");
         for (size_t i=0;i<sizeof(known)/sizeof(known[0]);i++) if (given && !strcmp(given,known[i])) error=known[i];
         return terminal(db,id,"failed",error,!started) ? 503 : 200;
@@ -372,7 +372,7 @@ static int completion(sqlite3 *db,const char *id,const char *lease,const cJSON *
     cJSON_AddStringToObject(public,"reply",reply); cJSON_AddStringToObject(public,"model",model);
     cJSON_AddItemToObject(public,"usage",cJSON_Duplicate(usage,1));
     char *json=cJSON_PrintUnformatted(public); cJSON_Delete(public);
-    if (!messages || strlen(messages)>1048576 || !json) { free(messages); free(json); *code="INVALID_RESULT"; return 400; }
+    if (!messages || strlen(messages)>AI_HISTORY_BYTES_MAX || !json) { free(messages); free(json); *code="INVALID_RESULT"; return 400; }
     if (prepare(db,&s,"UPDATE ai_conversations SET history=?,rounds=rounds+1,touched=strftime('%s','now') WHERE active_job=?")) { free(messages); free(json); return 503; }
     bind_text(s,1,messages); bind_text(s,2,id); free(messages); if (finish(s) || sqlite3_changes(db)!=1) { free(json); return 503; }
     if (prepare(db,&s,"UPDATE ai_jobs SET result=?,input_tokens=?,output_tokens=? WHERE id=?")) { free(json); return 503; }
@@ -386,8 +386,9 @@ enum MHD_Result ai_queue_internal(struct MHD_Connection *conn,const char *url,co
     const char *suffix=url+strlen("/internal/v1/queue");
     cJSON *input=length ? ai_parse(body,length) : NULL,*out=NULL; const char *code="AI_QUEUE_UNAVAILABLE"; int status=200;
     if (strcmp(method,"POST") || (length && !input)) { cJSON_Delete(input); return ai_error(conn,400,"INVALID_REQUEST"); }
-    if (ai_sql(db,"BEGIN IMMEDIATE")) { cJSON_Delete(input); return ai_error(conn,503,"STORE_BUSY"); }
-    if (ai_queue_expire(db,cfg)) status=503;
+    int read_only=!strcmp(suffix,"/budget-outbox");
+    if (ai_sql(db,read_only ? "BEGIN" : "BEGIN IMMEDIATE")) { cJSON_Delete(input); return ai_error(conn,503,"STORE_BUSY"); }
+    if (!strcmp(suffix,"/outbox") && ai_queue_expire(db,cfg)) status=503;
     else if (!strcmp(suffix,"/budget-outbox")) {
         sqlite3_stmt *s=NULL;
         if (prepare(db,&s,"SELECT j.id,b.reservation,j.status,j.provider_started,j.input_tokens,j.output_tokens,j.teacher FROM ai_budget_links b JOIN ai_jobs j ON j.id=b.job WHERE b.status!='finalized' AND j.status IN('succeeded','failed','cancelled') ORDER BY j.created LIMIT 100")) status=503;
@@ -430,15 +431,15 @@ enum MHD_Result ai_queue_internal(struct MHD_Connection *conn,const char *url,co
         else if (!strcmp(suffix,"/budget-reserved")) {
             const char *reservation=ai_text(input,"reservation"); sqlite3_stmt *s=NULL;
             if (!reservation || !*reservation || strlen(reservation)>128) { status=400; code="INVALID_REQUEST"; }
-            else if (prepare(db,&s,"UPDATE ai_budget_links SET reservation=?,status='reserved' WHERE job=? AND status IN('pending','reserved') AND EXISTS(SELECT 1 FROM ai_jobs WHERE id=? AND lease=? AND status='running' AND provider_started=0)")) status=503;
+            else if (prepare(db,&s,"UPDATE ai_budget_links SET reservation=?,status='reserved' WHERE job=? AND status IN('pending','reserved') AND EXISTS(SELECT 1 FROM ai_jobs WHERE id=? AND lease=? AND status='running' AND provider_started=0 AND lease_until>=strftime('%s','now'))")) status=503;
             else { bind_text(s,1,reservation); bind_text(s,2,id); bind_text(s,3,id); bind_text(s,4,lease); if (finish(s)) status=503; else if (!sqlite3_changes(db)) { status=409; code="LEASE_LOST"; } }
         }
         else if (!strcmp(suffix,"/complete")) status=completion(db,id,lease,input,&code);
         else if (!strcmp(suffix,"/heartbeat") || !strcmp(suffix,"/start")) {
             sqlite3_stmt *s=NULL;
             const char *sql=!strcmp(suffix,"/start") ?
-                "UPDATE ai_jobs SET provider_started=1,lease_until=strftime('%s','now')+? WHERE id=? AND lease=? AND status='running' AND cancel_requested=0" :
-                "UPDATE ai_jobs SET lease_until=strftime('%s','now')+? WHERE id=? AND lease=? AND status='running' AND cancel_requested=0";
+                "UPDATE ai_jobs SET provider_started=1,lease_until=strftime('%s','now')+? WHERE id=? AND lease=? AND status='running' AND cancel_requested=0 AND lease_until>=strftime('%s','now')" :
+                "UPDATE ai_jobs SET lease_until=strftime('%s','now')+? WHERE id=? AND lease=? AND status='running' AND cancel_requested=0 AND lease_until>=strftime('%s','now')";
             if (prepare(db,&s,sql)) status=503;
             else { sqlite3_bind_int(s,1,cfg->ai_lease_seconds); bind_text(s,2,id); bind_text(s,3,lease); if (finish(s)) status=503; else if (sqlite3_changes(db)!=1) { status=409; code="LEASE_LOST"; } }
         } else { status=404; code="NOT_FOUND"; }

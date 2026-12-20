@@ -4,7 +4,7 @@
 
 ## 启动与生效
 
-需要 SQLite ≥3.35、Node ≥22.19、Redis ≥6.2、Python ≥3.9，以及仓库现有 C 依赖。CI 使用 Node 24 与真实临时 Redis。
+需要 SQLite ≥3.35、Node ≥22.19、Redis ≥6.2、Python ≥3.9，完整测试另需 nginx（本机验证1.24），以及仓库现有 C 依赖。CI 使用 Node 24 与真实临时 Redis。
 
 ```sh
 make -C ai-service install
@@ -102,7 +102,7 @@ dispatcher 在 XADD 成功后标记已投递，queued 长时间未领取会重�
 
 未开始调用模型的租约过期任务可重派，最多 3 次；超过上限失败并退次。调用模型前先记录 provider_started；之后崩溃或失联会进入 AI_RESULT_UNKNOWN 和失败队列，不自动重跑，不保证外部供应商“恰好一次”。取消开始前的任务退次，开始后的取消保留次数，心跳失败会中止本地 Agent。已知明确的 B2 拒绝发生在 provider_started 之前，会退次。
 
-完整上下文仅在成功结果事务中更新；失败/取消不写入推理历史。会话维持每条线性对话最多 12 次成功追问、历史达到 64KB 后拒绝继续。此交付未把个人分支的讨论树合并进团队主线；这里持久化的是主线线性 Agent 上下文。
+完整上下文仅在成功结果事务中更新；失败/取消不写入推理历史。会话维持每条线性对话最多 12 次成功追问、C 与 Pi 统一以序列化 JSON 的 UTF-8 字节计量，历史预算1MiB；达到预算后拒绝继续。此交付未把个人分支的讨论树合并进团队主线；这里持久化的是主线线性 Agent 上下文。
 
 当前 C 实例共享同机 SQLite；不把 SQLite 放 NFS，不宣称跨机数据库高可用。Redis 单机 AOF 每秒刷盘可能丢失最近投递，但 queued 可补发；已发出模型调用的结果仍存在上述不确定边界。Streams 不是全系统分布式事务。
 
@@ -140,3 +140,11 @@ python3 -EB server/tests/ai_platform/check_platform.py
 新增验收使用临时 WAL 库、随机凭据、真实临时 Redis、双 C/Pi、本地 B2/语义/审核/告警接收器。包括跨实例上下文、C/Redis 重启、租约接管、已发送不重跑、幂等扣次、参数实际发给模拟模型、审核503、复核旧轮、查重一次性确认、预算不足不调用模型、最终结算、告警去重恢复和在线备份恢复。
 
 前端接口档案为 [ai-platform-api.md](ai-platform-api.md)，机器契约为 [ai-platform-openapi.json](ai-platform-openapi.json)。不提交或运行真实 API Key，不调用收费模型完成自动测试。
+
+## PR #56 审查修订
+
+- 教师API事务入口显式拆分：独立调用先取g_teacher_txn_lock再BEGIN；队列已持有独占连接和写事务时只调用teacher_api_resolve_in_transaction/teacher_api_refund_in_transaction，两者不取全局互斥锁、不提交或回滚调用者事务。不能在持有SQLite写锁时调用独立入口。
+- 公共GET任务查询使用只读快照，不再扫描/处理全库过期任务；dispatcher的queue/outbox负责过期租约维护，budget-outbox也是只读快照。租约过期后heartbeat/start/complete不能重新激活，即使维护扫描尚未运行。
+- C/Pi历史预算统一1MiB UTF-8字节，保留12轮上限。完整工具消息不截断；提交和完成使用同一预算。生成后超出预算返回明确CONVERSATION_LIMIT并保留原成功历史，不把持久化400误当完成，也不盲重跑模型。公开请求64KiB和可信完成接口2MiB限制不变。
+- nginx站点显式拒绝/internal及/internal/前缀，包括带静态扩展、URI编码或重复斜杠的路径。只将nginx端口暴露到公网；C/Pi控制端口应限制在本机/受信内网。后端内部token校验继续保留。
+- CI的checkout/setup-node使用v6（Action运行时Node24），业务测试的Node版本沿用原设置。CI额外安装nginx，真实代理回归检查公开API仍可用且内部请求没有抵达上游。

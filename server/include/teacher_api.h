@@ -19,6 +19,13 @@ const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, i
 const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access);
 int teacher_api_refund(sqlite3 *db, sqlite3_int64 charge_id);
+/* Explicit caller-owned transaction API. db must be an exclusive pool connection
+ * with BEGIN IMMEDIATE already held by this thread. These functions never take
+ * g_teacher_txn_lock or BEGIN/COMMIT/ROLLBACK; the caller rolls back on failure.
+ * Do not call standalone helpers above from an existing transaction. */
+const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db, int user,
+    const char *role, int question, int charge, TeacherExecution *execution, cJSON **access);
+int teacher_api_refund_in_transaction(sqlite3 *db, sqlite3_int64 charge_id);
 /* Read-only isolated restore verification; no secrets returned or printed. */
 int teacher_api_verify_all(const AppConfig *cfg, sqlite3 *db);
 /* 用量只读聚合：teacher>0 该教师视图，teacher=0 全局视图（管理员）。成功返回 NULL，*out 由调用者 cJSON_Delete。 */

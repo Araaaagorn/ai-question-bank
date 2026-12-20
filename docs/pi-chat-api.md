@@ -344,3 +344,7 @@ try {
 ## 持久队列与参数扩展
 
 AI_TRANSPORT=streams时由C生成持久job_id，任意Pi恢复完整上下文。支持UUID v4 Idempotency-Key。新增配置、审核422/503、预算失败、恢复边界见 [ai-platform-api.md](ai-platform-api.md) 与 [ai-platform-delivery.md](ai-platform-delivery.md)。兼容HTTP路径保持原行为；成本路由要求streams。
+
+### PR #56 审查修订
+
+对话历史预算统一为1MiB序列化JSON的UTF-8字节、最多12轮成功提问；公开请求仍限64KiB。GET任务状态不取得SQLite写锁，过期租约由dispatcher维护，过期worker不能通过心跳或完成回执续命。部署nginx拒绝/internal/对外访问。详见ai-platform-delivery.md的审查修订。

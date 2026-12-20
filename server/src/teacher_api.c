@@ -236,17 +236,15 @@ static cJSON *access_json(const AppConfig *cfg,int teacher,int student,int used,
     if (!ok) { cJSON_Delete(root); return NULL; }
     return root;
 }
-const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
+const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db, int user, const char *role, int question,
                                int charge, TeacherExecution *execution, cJSON **access) {
     memset(execution,0,sizeof(*execution)); *access=NULL;
+    if (sqlite3_get_autocommit(db)) return UNAVAILABLE;
     if (cfg->ai_student_daily_limit<1 || cfg->ai_student_daily_limit>10000) return UNAVAILABLE;
     sqlite3_stmt *s=NULL; const char *error=UNAVAILABLE;
     char actor[1024],owner[1024]; Slot slot; int teacher=0,used=0;
     time_t now=time(NULL); if (now<0) return UNAVAILABLE;
     sqlite3_int64 day=((sqlite3_int64)now+28800)/86400;
-    int own_txn=sqlite3_get_autocommit(db);
-    pthread_mutex_lock(&g_teacher_txn_lock);
-    if (own_txn && run(db,"BEGIN IMMEDIATE")) { pthread_mutex_unlock(&g_teacher_txn_lock); return UNAVAILABLE; }
     if (identity(db,user,role,actor)) goto done;
     if (prepare(db,"SELECT value FROM qdata WHERE key_name=CAST(? AS TEXT) AND value_name='teacher_id'",&s)) goto done;
     sqlite3_bind_int(s,1,question);
@@ -283,23 +281,18 @@ const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, con
     }
     *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,NULL);
     if (!*access) { error=UNAVAILABLE; goto done; }
-    if (own_txn && run(db,"COMMIT")) { error=UNAVAILABLE; goto done; }
 done:
     sqlite3_finalize(s);
     if (error) {
-        if (own_txn) run(db,"ROLLBACK");
         teacher_api_clear(execution);
         /* 存储/加密故障不得带出此前构造的allowed=true快照。 */
         if (teacher_api_error_status(error)>=500) { cJSON_Delete(*access); *access=NULL; }
     }
-    pthread_mutex_unlock(&g_teacher_txn_lock);
     return error;
 }
-int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
+int teacher_api_refund_in_transaction(sqlite3 *db,sqlite3_int64 id) {
     if (id<=0) return 0;
-    int own_txn=sqlite3_get_autocommit(db);
-    pthread_mutex_lock(&g_teacher_txn_lock);
-    if (own_txn && run(db,"BEGIN IMMEDIATE")) { pthread_mutex_unlock(&g_teacher_txn_lock); return -1; }
+    if (sqlite3_get_autocommit(db)) return -1;
     sqlite3_stmt *s=NULL; int ok=0;
     if (prepare(db,"UPDATE teacher_ai_usage SET used=used-1 WHERE used>0 AND (student_id,teacher_id,day) IN "
         "(SELECT student_id,teacher_id,day FROM teacher_ai_charges WHERE id=? AND released=0)",&s)) goto done;
@@ -308,12 +301,44 @@ int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
     if (prepare(db,"UPDATE teacher_ai_charges SET released=1 WHERE id=? AND released=0",&s)) goto done;
     sqlite3_bind_int64(s,1,id); if (sqlite3_step(s)!=SQLITE_DONE) goto done;
     sqlite3_finalize(s); s=NULL;
-    if (own_txn && run(db,"COMMIT")) goto done;
     ok=1;
 done:
-    sqlite3_finalize(s); if (!ok) if (own_txn) run(db,"ROLLBACK");
-    pthread_mutex_unlock(&g_teacher_txn_lock);
+    sqlite3_finalize(s);
     return ok ? 0 : -1;
+}
+/* Standalone helpers always take the compatibility mutex BEFORE SQLite's write
+ * transaction. Do not infer transaction ownership from autocommit before locking:
+ * a different standalone thread may currently own a transaction on the shared DB.
+ * Queue callers have an exclusive pool connection and use the explicit _in_transaction
+ * entry points above, which neither acquire this mutex nor finish the caller's txn. */
+const char *teacher_api_resolve(const AppConfig *cfg, sqlite3 *db, int user, const char *role,
+                               int question, int charge, TeacherExecution *execution, cJSON **access) {
+    memset(execution,0,sizeof(*execution)); *access=NULL;
+    pthread_mutex_lock(&g_teacher_txn_lock);
+    const char *error=UNAVAILABLE;
+    if (!run(db,"BEGIN IMMEDIATE")) {
+        error=teacher_api_resolve_in_transaction(cfg,db,user,role,question,charge,execution,access);
+        if (!error && run(db,"COMMIT")) error=UNAVAILABLE;
+        if (error) run(db,"ROLLBACK");
+    }
+    pthread_mutex_unlock(&g_teacher_txn_lock);
+    if (error) {
+        teacher_api_clear(execution);
+        if (teacher_api_error_status(error)>=500) { cJSON_Delete(*access); *access=NULL; }
+    }
+    return error;
+}
+int teacher_api_refund(sqlite3 *db,sqlite3_int64 id) {
+    if (id<=0) return 0;
+    pthread_mutex_lock(&g_teacher_txn_lock);
+    int result=-1;
+    if (!run(db,"BEGIN IMMEDIATE")) {
+        result=teacher_api_refund_in_transaction(db,id);
+        if (!result && run(db,"COMMIT")) result=-1;
+        if (result) run(db,"ROLLBACK");
+    }
+    pthread_mutex_unlock(&g_teacher_txn_lock);
+    return result;
 }
 /* AI 用量只读聚合（详细功能说明书 §5.8/§7.2）：teacher>0 为该教师视图
  * （total_calls/by_day/by_student），teacher=0 为全局视图

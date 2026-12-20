@@ -98,6 +98,7 @@ mkdir -p "$AQB_TEST_BIN_DIR"
 # 格式：test_name|编译命令
 # 每次新增 C 测试源文件时，在此添加一行即可。
 COMPILE_RULES=(
+    "teacher_api_lock_order|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/teacher_api/case_unit_lock_order.c src/teacher_api.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lcrypto -lm -o ${AQB_TEST_BIN_DIR}/teacher_api_lock_order"
     "account_password_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/accounts/case_unit_password.c src/password.c src/accounts.c src/db.c src/ids.c src/kv_store.c src/auth.c src/session_store.c src/audit.c src/ai_access.c src/teacher_api.c third_party/cJSON.c -Wl,--wrap=RAND_bytes -lmicrohttpd -lsqlite3 -lcrypto -l:libargon2.so.1 -lpthread -lm -o ${AQB_TEST_BIN_DIR}/account_password_unit"
     "audit_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/audit/case_unit.c src/audit.c src/teacher_api.c src/ai_access.c src/kv_store.c third_party/cJSON.c -lsqlite3 -lmicrohttpd -lcrypto -lm -o ${AQB_TEST_BIN_DIR}/audit_unit"
     "chat_json_unit|gcc -std=c11 -Iinclude -Ithird_party -O0 -Wall -Wextra -pthread tests/chat_async/case_unit_json.c third_party/cJSON.c -o ${AQB_TEST_BIN_DIR}/chat_json_unit"

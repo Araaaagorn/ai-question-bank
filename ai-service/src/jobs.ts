@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Config } from './config.js';
 import { startAgent, type AgentRun, type Completion } from './agent.js';
-import { ApiError, type Submission, type JobStatus, type TeachingMode } from './contracts.js';
+import { ApiError, MAX_HISTORY_BYTES, type Submission, type JobStatus, type TeachingMode } from './contracts.js';
 import type { TeachingContext } from './teaching.js';
 
 interface Conversation {
@@ -75,7 +75,7 @@ export class Jobs {
       }
       if (conversation.activeJob) throw new ApiError(409, 'CONVERSATION_BUSY', '请等待当前解答完成');
       // 保留完整工具消息，达到历史边界时明确要求新对话，不截断工具调用对。
-      if (JSON.stringify(conversation.messages).length > 64000 ||
+      if (Buffer.byteLength(JSON.stringify(conversation.messages), 'utf8') >= MAX_HISTORY_BYTES ||
           conversation.messages.filter(message => message.role === 'user').length >= 12) {
         throw new ApiError(409, 'CONVERSATION_LIMIT', '对话较长，请新建对话继续');
       }
@@ -160,6 +160,8 @@ export class Jobs {
       const settings = { ...runConfig(this.config,job.request), timeoutMs: remaining };
       job.run = startAgent(settings, job.request, job.conversation.messages, job.teaching);
       const result = await job.run.completion;
+      if (Buffer.byteLength(JSON.stringify(result.messages),'utf8') > MAX_HISTORY_BYTES)
+        throw new ApiError(409,'CONVERSATION_LIMIT','上下文超过1MiB，请新建对话继续');
       if (job.status !== 'cancelled') {
         job.status = 'succeeded'; job.result = { ...result, messages: [] };
         job.conversation.messages = result.messages;

@@ -245,6 +245,15 @@ def main():
             assert internal('queue/claim', {'job_id': job['job_id']})[0] == 200
             old_lease = sql('SELECT lease FROM ai_jobs WHERE id=?', (job['job_id'],))[0][0]
             sql("UPDATE ai_jobs SET lease_until=strftime('%s','now')-1 WHERE id=?", (job['job_id'],))
+            # Reads never acquire the writer or run maintenance. Expired leases
+            # cannot be revived by a heartbeat/start/complete before the sweep.
+            for operation in ['heartbeat','start','complete']:
+                assert internal('queue/'+operation,{'job_id':job['job_id'],'lease':old_lease,'status':'failed','code':'AI_UPSTREAM_ERROR'})[0]==409
+            assert sql('SELECT status FROM ai_jobs WHERE id=?',(job['job_id'],))[0][0]=='running'
+            with sqlite3.connect(base_env['DATABASE_PATH'],timeout=5) as held_writer:
+                held_writer.execute('BEGIN IMMEDIATE')
+                state=request(base,'/api/v1/chat/'+job['job_id'],token=student)
+                assert state[0]==200 and state[1]['status']=='running',state
             assert internal('queue/outbox')[0] == 200
             assert sql('SELECT status FROM ai_jobs WHERE id=?', (job['job_id'],))[0][0] == 'queued'
             assert internal('queue/heartbeat', {'job_id': job['job_id'], 'lease': old_lease})[0] == 409
@@ -259,10 +268,20 @@ def main():
             result={'job_id':large['job_id'],'lease':held['lease'],'status':'succeeded',
                     'result':{'reply':'x'*60000,'model':'teacher-model','usage':{'input_tokens':10,'output_tokens':10,'model_calls':1,'tool_calls':0}},
                     'history':[{'role':'user','content':'history'*11000}]}
+            oversized={**result,'history':[{'role':'user','content':'x'*(1024*1024)}]}
+            rejected=internal('queue/complete',oversized)
+            assert rejected[0]==400 and rejected[1]['code']=='INVALID_RESULT',rejected
+            assert sql('SELECT rounds FROM ai_conversations WHERE id=?',(large['conversation_id'],))[0][0]==0
             assert internal('queue/complete',result)[0]==200
             assert internal('queue/complete',result)[0]==200
             assert sql('SELECT rounds FROM ai_conversations WHERE id=?',(large['conversation_id'],))[0][0]==1
             assert request(base,'/internal/v1/queue/complete','POST',result,student)[0]==413
+            saved_history=sql('SELECT history FROM ai_conversations WHERE id=?',(large['conversation_id'],))[0][0]
+            multibyte_history=json.dumps([{'role':'user','content':'中'*350000}],ensure_ascii=False,separators=(',',':'))
+            assert len(multibyte_history)<1024*1024<len(multibyte_history.encode())
+            sql('UPDATE ai_conversations SET history=? WHERE id=?',(multibyte_history,large['conversation_id']))
+            assert submit('超过字节预算',conversation_id=large['conversation_id'])[1]['code']=='CONVERSATION_LIMIT'
+            sql('UPDATE ai_conversations SET history=? WHERE id=?',(saved_history,large['conversation_id']))
             for pi_port, name in [(pp, 'pi-a'), (pp2, 'pi-b')]:
                 spawn([node, ROOT / 'ai-service/dist/src/server.js'], {**base_env, 'AI_SERVICE_PORT': str(pi_port), 'INSTANCE_ID': name}, name)
                 wait(f'http://127.0.0.1:{pi_port}', '/health')
@@ -274,6 +293,11 @@ def main():
                         return state
                     time.sleep(0.05)
                 raise AssertionError('queue completion timeout')
+            status,large_follow=submit('继续大于64KB的完整历史',conversation_id=large['conversation_id'])
+            assert status==202,large_follow
+            assert '第 2 轮' in completed(large_follow)['reply']
+            continued_history=json.loads(sql('SELECT history FROM ai_conversations WHERE id=?',(large['conversation_id'],))[0][0])
+            assert continued_history[0]['content']=='history'*11000
             status, first = submit()
             assert status == 202, first
             done = completed(first)
@@ -325,6 +349,21 @@ def main():
             assert request(base,'/api/v1/teacher/ai-usage',token=other_token)[1]['total_calls']==0
             assert request(base,'/api/v1/teacher/ai-usage',token=student)[0]==403
             assert request(base,'/api/v1/admin/usage-stats',token=teacher)[0]==403
+            # Exercise the actual route combination reported by review, with
+            # independent pool connections while teacher configuration rotates.
+            def rotate_key(_):
+                status,data=request(base,'/api/v1/teacher/ai-api','PUT',{'api_key':fake_key,'model':'deepseek-flash'},teacher)
+                assert status==200,data
+            def submit_cancel(index):
+                status,item=submit('并发锁序回归'+str(index))
+                assert status==202,item
+                cancelled=request(base,'/api/v1/chat/'+item['job_id'],'DELETE',token=student)
+                assert cancelled[0]==200,cancelled
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                futures=[]
+                for index in range(8):
+                    futures.extend([pool.submit(rotate_key,index),pool.submit(submit_cancel,index)])
+                for future in futures: future.result(timeout=10)
             # Persistent alert transitions: repeated outage/backlog only emits once, then one recovery.
             for path in ['/api/v1/admin/health-stats', '/api/v1/admin/platform-config', '/api/v1/admin/moderation-reviews']:
                 assert request(base, path, token=student)[0] == 403
