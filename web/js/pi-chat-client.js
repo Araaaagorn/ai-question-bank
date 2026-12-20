@@ -74,7 +74,7 @@ window.PiChatClient = (() => {
   /** 提交 AI 任务并轮询直到完成/失败/取消/超时。
    * @returns {Promise<Object>} 最终任务对象（含 reply、conversation_id）
    */
-  async function sendPiChat({ questionId, message, conversationId, token,
+  async function sendPiChat({ questionId, message, conversationId, parentNodeId, token,
                               mode, studentAnswer,
                               baseUrl = '', onStatus = () => {}, signal,
                               pollMs = 800, timeoutMs = 45000 }) {
@@ -88,6 +88,15 @@ window.PiChatClient = (() => {
           Array.from(studentAnswer).length > 4000 || studentAnswer.includes('\0'))) ||
         (mode !== undefined && ((mode === 'review') !== (studentAnswer !== undefined)))) {
       throw new PiChatError('请检查教学模式和学生作答；错因分析需要提供作答', { code: 'INVALID_REQUEST', status: 400 });
+    }
+
+    if (parentNodeId !== undefined &&
+        (!Number.isInteger(parentNodeId) || parentNodeId <= 0)) {
+      throw new PiChatError('分支节点 id 不合法', { code: 'INVALID_REQUEST', status: 400 });
+    }
+    /* 分叉必须挂在已有会话上，否则后端无法校验归属。 */
+    if (parentNodeId !== undefined && !conversationId) {
+      throw new PiChatError('分叉需要先有会话', { code: 'INVALID_REQUEST', status: 400 });
     }
 
     const controller = new AbortController();
@@ -152,6 +161,7 @@ window.PiChatClient = (() => {
         question_id: questionId,
         message,
         ...(conversationId ? { conversation_id: conversationId } : {}),
+        ...(parentNodeId ? { parent_node_id: parentNodeId } : {}),
         ...(mode !== undefined ? { mode } : {}),
         ...(studentAnswer !== undefined ? { student_answer: studentAnswer } : {}),
       });

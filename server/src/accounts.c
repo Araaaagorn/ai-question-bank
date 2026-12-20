@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "accounts.h"
+#include "conversations.h"
 #include "audit.h"
 #include "auth.h"
 #include "db.h"
@@ -239,6 +240,11 @@ int account_create(sqlite3 *db, const char *admin_token, const char *username,
     cJSON *user = NULL;
     if (lookup(db, username, 0, &user) != 200) return finish(db, 500);
     int id = user_id(user);
+    if (!admin_token &&
+        notifications_create(db, id, "system", "system:welcome", "欢迎使用 AI 题库",
+                             "在题目页开始提问，个人中心可查看额度、学习记录与投稿进度。",
+                             "/#me") != 0)
+        fprintf(stderr, "[accounts] welcome_notify_failed\n");
     if ((!admin_token && issue_token(db, user, response)) ||
         record(db, admin_token ? actor.user_id : id, "users", admin_token ? "create" : "register", id, 201) ||
         !cJSON_AddItemToObject(response, "user", user)) {

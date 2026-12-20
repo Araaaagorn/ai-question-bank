@@ -6,6 +6,7 @@
 #include <time.h>
 #include <openssl/crypto.h>
 #include "chat_executor.h"
+#include "conversations.h"
 #include "cJSON.h"
 #include "ai_transfer.h"
 #include "ai_client.h"
@@ -36,6 +37,8 @@ struct ChatExecutor {
     pthread_cond_t completed;
     pthread_cond_t responses;
     pthread_t io_thread;
+    pthread_t reconciler;
+    int reconciler_started;
     pthread_t *workers;
     int worker_count;
     int stopping;
@@ -71,6 +74,9 @@ static void clear_payload(ChatTask *task) {
 
 static void free_task(ChatTask *task) {
     clear_payload(task);
+    /* message 必须活到 finalizer 落库之后：finish_task 先于持久化执行，
+     * 在 clear_payload 里释放会让节点内容变成空指针。 */
+    free(task->request.message);
     free(task->json);
     free(task);
 }
@@ -167,6 +173,47 @@ static void fail_task(ChatTask *task, unsigned int status, const char *json, int
     finish_task(task);
 }
 
+/* C2：任务终态落 conversation_nodes。
+ * POST 202 落 user 节点；GET/DELETE 回执落终态并在成功时补写 assistant。
+ * 写失败只记日志，不影响回包——之后任意一次 GET 会按同一 job_id 幂等补写。 */
+static void persist_chat(sqlite3 *db, const ChatTask *task) {
+    if (db == NULL || task == NULL || task->json == NULL) return;
+    cJSON *json = cJSON_Parse(task->json);
+    if (json == NULL) return;
+    cJSON *job = cJSON_GetObjectItemCaseSensitive(json, "job_id");
+    cJSON *conversation = cJSON_GetObjectItemCaseSensitive(json, "conversation_id");
+    cJSON *state = cJSON_GetObjectItemCaseSensitive(json, "status");
+    cJSON *reply = cJSON_GetObjectItemCaseSensitive(json, "reply");
+    int rc = 0;
+    if (strcmp(task->request.method, "POST") == 0) {
+        if (cJSON_IsString(job) && cJSON_IsString(conversation) && task->request.message != NULL) {
+            ConversationTurn turn = {
+                .conversation_id = conversation->valuestring,
+                .job_id = job->valuestring,
+                .user_id = task->request.user_id,
+                .question_id = task->request.question_id,
+                .parent_node_id = task->request.parent_node_id,
+                .message = task->request.message,
+            };
+            rc = conversation_begin(db, &turn);
+        }
+        /* Pi 也可能同步返回终态（200），同样回写一次。 */
+        if (rc == 0 && cJSON_IsString(job) && cJSON_IsString(state) &&
+            strcmp(state->valuestring, "succeeded") == 0)
+            rc = conversation_settle(db, job->valuestring, state->valuestring,
+                                     cJSON_IsString(reply) ? reply->valuestring : NULL);
+    } else {
+        const char *prefix = "/internal/v1/jobs/";
+        size_t length = strlen(prefix);
+        const char *job_id = task->request.path + length;
+        if (strncmp(task->request.path, prefix, length) == 0 && cJSON_IsString(state))
+            rc = conversation_settle(db, job_id, state->valuestring,
+                                     cJSON_IsString(reply) ? reply->valuestring : NULL);
+    }
+    if (rc != 0) fprintf(stderr, "[chat-executor] persist_failed\n");
+    cJSON_Delete(json);
+}
+
 static void *finalize_requests(void *argument) {
     ChatExecutor *executor = argument;
     for (;;) {
@@ -203,6 +250,7 @@ static void *finalize_requests(void *argument) {
             if (audit_db) {
                 audit_chat(audit_db, task->request.user_id,
                            task->request.method, (int)task->status, task->json);
+                persist_chat(audit_db, task);
                 db_release(audit_db);
             }
         }
@@ -384,6 +432,65 @@ static void *run_io(void *argument) {
     }
 }
 
+/* C2：关闭页面后的兜底对账。
+ * 任务终态只依赖 Pi 的 job_id：定期扫"超过 5 秒仍未回写"的 user 节点，
+ * 用 GET /internal/v1/jobs/{id} 取回真实终态补写，绝不重新提交模型。
+ * 404 表示 Pi 侧已过期，标记 failed，避免节点树永久停在等待态。 */
+static void reconcile_once(ChatExecutor *executor) {
+    sqlite3 *db = db_acquire();
+    if (db == NULL) return;
+    char jobs[20][40];
+    int owners[20];
+    int count = 0;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT job_id,owner_user_id FROM conversation_nodes"
+            " WHERE role='user' AND status='pending' AND job_id IS NOT NULL"
+            " AND created_at < CAST(strftime('%s','now') AS INTEGER) - 5"
+            " ORDER BY id LIMIT 20", -1, &st, NULL) == SQLITE_OK) {
+        while (count < 20 && sqlite3_step(st) == SQLITE_ROW) {
+            const char *job = (const char *)sqlite3_column_text(st, 0);
+            if (job == NULL || strlen(job) != 36) continue;
+            memcpy(jobs[count], job, 37);
+            owners[count] = sqlite3_column_int(st, 1);
+            count++;
+        }
+        sqlite3_finalize(st);
+    }
+    for (int i = 0; i < count; i++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/internal/v1/jobs/%.36s", jobs[i]);
+        char *json = NULL;
+        int status = ai_service_request(executor->cfg, "GET", path, owners[i], NULL, &json);
+        cJSON *body = json != NULL ? cJSON_Parse(json) : NULL;
+        cJSON *state = cJSON_GetObjectItemCaseSensitive(body, "status");
+        cJSON *reply = cJSON_GetObjectItemCaseSensitive(body, "reply");
+        if (status == 200 && cJSON_IsString(state))
+            conversation_settle(db, jobs[i], state->valuestring,
+                                cJSON_IsString(reply) ? reply->valuestring : NULL);
+        else if (status == 404)
+            conversation_expire(db, jobs[i]);
+        cJSON_Delete(body);
+        free(json);
+    }
+    db_release(db);
+}
+
+static void *run_reconciler(void *argument) {
+    ChatExecutor *executor = argument;
+    for (;;) {
+        for (int slice = 0; slice < 4; slice++) {
+            struct timespec pause = {0, 500 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+            pthread_mutex_lock(&executor->lock);
+            int stop = executor->stopping;
+            pthread_mutex_unlock(&executor->lock);
+            if (stop) return NULL;
+        }
+        reconcile_once(executor);
+    }
+}
+
 ChatExecutor *chat_executor_start(const AppConfig *cfg) {
     ChatExecutor *executor = calloc(1, sizeof(*executor));
     if (!executor) return NULL;
@@ -417,6 +524,8 @@ ChatExecutor *chat_executor_start(const AppConfig *cfg) {
         ++executor->worker_count;
     }
     if (pthread_create(&executor->io_thread, NULL, run_io, executor)) goto failure;
+    if (pthread_create(&executor->reconciler, NULL, run_reconciler, executor)) goto failure;
+    executor->reconciler_started = 1;
     ai_client_async_capacity((unsigned int)cfg->ai_proxy_concurrency);
     return executor;
 failure:
@@ -435,6 +544,7 @@ void chat_executor_stop(ChatExecutor *executor) {
     curl_multi_wakeup(executor->multi);
     pthread_mutex_unlock(&executor->lock);
     pthread_join(executor->io_thread, NULL);
+    if (executor->reconciler_started) pthread_join(executor->reconciler, NULL);
     ai_client_async_capacity(0);
     pthread_mutex_lock(&executor->lock);
     executor->workers_stop = 1;

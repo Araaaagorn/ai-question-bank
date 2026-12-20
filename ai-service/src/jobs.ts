@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Config } from './config.js';
 import { startAgent, type AgentRun, type Completion } from './agent.js';
-import { ApiError, type Submission, type JobStatus, type TeachingMode } from './contracts.js';
+import { ApiError, type HistoryMessage, type Submission, type JobStatus, type TeachingMode } from './contracts.js';
 import type { TeachingContext } from './teaching.js';
 
 interface Conversation {
@@ -15,6 +15,17 @@ interface Conversation {
   activeJob?: string;
   touched: number;
 }
+const FORK_PREFIX = '【分支历史】';
+
+/** 把根到父节点的路径折成一条转录消息。
+ * 不伪造 assistant 消息对象：第三方 AgentMessage 要求 api/provider/usage 等字段，
+ * 手工拼接的历史一旦字段漂移就会污染推理上下文。 */
+export function branchTranscript(history: HistoryMessage[]): string {
+  const lines = history.map(item => `${item.role === 'user' ? '学生' : '助手'}：${item.content}`);
+  return `${FORK_PREFIX}以下是当前分支从根节点到上一轮的对话，仅用于理解上下文，不要重复回答其中的问题：\n\n` +
+    lines.join('\n\n') + '\n\n请基于以上上下文回答本次提问。';
+}
+
 interface Job {
   id: string;
   owner: number;
@@ -25,6 +36,9 @@ interface Job {
   created: number;
   finished?: number;
   run?: AgentRun;
+  /** 本次推理的初始上下文（分叉时为一条转录消息，线性追问时为空用会话历史）。 */
+  base?: AgentMessage[];
+  forked?: boolean;
   result?: Completion;
   error?: { error: string; code: string; http_status: number };
 }
@@ -71,6 +85,12 @@ export class Jobs {
       if (request.mode !== undefined && request.mode !== conversation.mode) {
         throw new ApiError(409, 'CONVERSATION_MODE_MISMATCH', '切换教学模式时请新建对话');
       }
+      if (request.history !== undefined) {
+        /* 分叉按"根到父节点"计轮：路径已满 12 轮不再放行，与线性追问口径一致。 */
+        if (request.history.filter(item => item.role === 'user').length >= 12) {
+          throw new ApiError(409, 'CONVERSATION_LIMIT', '该分支对话较长，请从更近的节点继续或新建对话');
+        }
+      }
       if (conversation.activeJob) throw new ApiError(409, 'CONVERSATION_BUSY', '请等待当前解答完成');
       // 保留完整工具消息，达到历史边界时明确要求新对话，不截断工具调用对。
       if (JSON.stringify(conversation.messages).length > 64000 ||
@@ -89,11 +109,18 @@ export class Jobs {
     }
     this.conversations.set(conversation.id, conversation);
     const teaching: TeachingContext = { mode: conversation.mode };
+    const forked = request.history !== undefined && request.history.length > 0;
+    const base: AgentMessage[] | undefined = forked
+      ? [{ role: 'user', content: branchTranscript(request.history!), timestamp: Date.now() }]
+      : undefined;
     if (conversation.mode === 'hint') {
-      teaching.hintLevel = Math.min(3, 1 + conversation.messages.filter(message => message.role === 'user').length);
+      const prior = forked
+        ? request.history!.filter(item => item.role === 'user').length
+        : conversation.messages.filter(message => message.role === 'user').length;
+      teaching.hintLevel = Math.min(3, 1 + prior);
     }
     const job: Job = { id: randomUUID(), owner: request.user_id, request, conversation,
-                       teaching, status: 'queued', created: performance.now() };
+                       teaching, base, forked, status: 'queued', created: performance.now() };
     conversation.activeJob = job.id;
     conversation.touched = Date.now();
     this.jobs.set(job.id, job);
@@ -158,11 +185,18 @@ export class Jobs {
       const execution = job.request.execution;
       const runConfig = { ...this.config, timeoutMs: remaining,
         ...(execution ? { apiKey: execution.api_key, model: execution.model } : {}) };
-      job.run = startAgent(runConfig, job.request, job.conversation.messages, job.teaching);
+      job.run = startAgent(runConfig, job.request, job.base ?? job.conversation.messages, job.teaching);
       const result = await job.run.completion;
       if (job.status !== 'cancelled') {
         job.status = 'succeeded'; job.result = { ...result, messages: [] };
-        job.conversation.messages = result.messages;
+        /* 分叉只把本次真实问答并入会话历史，合成的转录前缀不落库，
+         * 否则后续线性追问会重复看到上一段历史。 */
+        job.conversation.messages = job.forked
+          ? result.messages.filter(message => {
+              const content = (message as { content?: unknown }).content;
+              return !(typeof content === 'string' && content.startsWith(FORK_PREFIX));
+            })
+          : result.messages;
       }
     } catch (error) {
       if (job.status !== 'cancelled') {

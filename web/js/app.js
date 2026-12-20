@@ -19,6 +19,9 @@ function route() {
   });
   /* 教师 AI 配置页同理，只在 #teacher-api 下显示 */
   $('page-teacher-api').classList.add('hidden');
+  /* 个人中心（C4）同样集中隐藏 */
+  const mePage = $('page-me');
+  if (mePage) mePage.classList.add('hidden');
   /* 题目表单页同理，只在 #question-form/ 下显示；
    * 集中隐藏可避免每个页面的 show() 都要枚举新页面。 */
   $('page-question-form').classList.add('hidden');
@@ -75,7 +78,9 @@ function route() {
     return;
   }
 
-  if (hash === '#profile' || hash === '#admin-users' || hash === '#audit-logs') {
+  if (hash === '#me') {
+    MePage.show();
+  } else if (hash === '#profile' || hash === '#admin-users' || hash === '#audit-logs') {
     AccountsPage.show(hash);
   } else if (hash === '#questions') {
     QuestionsPage.show();
@@ -128,6 +133,14 @@ window.app = {
 
   sendChat() {
     ChatPage.sendMessage();
+  },
+
+  renderChatTree() {
+    ChatPage.renderTree();
+  },
+
+  toggleChatTree() {
+    ChatPage.toggleTree();
   },
 
   cancelChat() {

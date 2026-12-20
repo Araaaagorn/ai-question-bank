@@ -13,6 +13,7 @@
 #include "teacher_api.h"
 #include "exams.h"
 #include "submissions.h"
+#include "conversations.h"
 #include "auth.h"
 #include "audit.h"
 
@@ -92,6 +93,13 @@ int main(void) {
 
     if (submissions_init(db) != 0) {
         fprintf(stderr, "投稿存储初始化失败\n");
+        db_release(db); db_pool_close(); return 1;
+    }
+
+    /* 对话节点与通知（工作包 C）：必须在 submissions/users 之后建表，
+     * 个人中心聚合会读取这两张表。 */
+    if (conversations_init(db) != 0) {
+        fprintf(stderr, "对话节点存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;
     }
 

@@ -59,10 +59,13 @@ POST /api/v1/chat
 | question_id | integer | 是 | 1–2147483647，必须是已有且可用的题目 |
 | message | string | 是 | 1–4000 个 Unicode 字符，不允许全空白或 NUL |
 | conversation_id | string | 否 | 后端返回的 UUID；限定同用户、同题目、同教学模式 |
+| parent_node_id | integer | 否 | 分支起点节点；必须同时属于该 conversation、该 question 与当前用户，任一不符返回 404 `NODE_NOT_FOUND`；不传则线性接到最后一条助手回复 |
 | mode | string | 否 | solve / hint / review；新对话默认 solve，追问省略时继承 |
 | student_answer | string | review 每轮必填 | 1–4000 个 Unicode 字符，非空白，无 NUL；其他模式不接受 |
 
 不发送 user_id、模型、API Key、系统提示、工具配置或自定义 history。
+
+`parent_node_id` 只由 C 后端使用：C 按该节点上溯根路径组装 `history`，再作为**内部字段**转给 Pi。`history` 仅接受 `[{role:"user"|"assistant",content}]`，最多 24 条、单条 1–8000 字、总长 ≤64000 字节；缺 `conversation_id`、role 非法或超限返回 400。Pi 把历史转录为一条标注「仅用于理解上下文，不要重复回答」的前缀消息参与本轮推理，**不写入会话上下文**，因此下一轮线性追问的轮次不会被重复累计。
 未知字段、重复 JSON 字段及非法字段类型返回 400；请求体最大 64 KiB。
 
 成功响应 **HTTP 202**：

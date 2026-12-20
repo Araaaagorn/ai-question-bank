@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "submissions.h"
+#include "conversations.h"
 #include "questions.h"
 #include "question_import.h"
 #include "exams.h"
@@ -422,6 +423,25 @@ static int publish(Request *r, const cJSON *row, const cJSON *fields, int review
     return question_write(r->db, *qid, fields, 1, *owner, number(row, "student_id"), reviewer);
 }
 
+/* C5：审核结果通知。与投稿状态更新在同一事务内，落库即代表"结果已产生"；
+ * 去重键为 submission:<id>:<attempt>，同一轮重复审核/重放不会重复投递。 */
+static void notify_review(sqlite3 *db, int student, int submission, int attempt,
+                          int approve, int approved_question, const char *comment) {
+    if (student <= 0) return;
+    char key[64], title[64], content[512];
+    snprintf(key, sizeof(key), "submission:%d:%d", submission, attempt);
+    snprintf(title, sizeof(title), "%s", approve ? "投稿已通过审核" : "投稿未通过审核");
+    if (approve && approved_question > 0)
+        snprintf(content, sizeof(content), "投稿 #%d 已发布为题目 #%d。%s", submission,
+                 approved_question, comment != NULL ? comment : "");
+    else
+        snprintf(content, sizeof(content), "投稿 #%d 未通过审核。%s", submission,
+                 comment != NULL ? comment : "");
+    if (notifications_create(db, student, "submission_review", key, title, content,
+                             "/#submissions") != 0)
+        fprintf(stderr, "[submissions] notify_failed\n");
+}
+
 static int conclude(Request *r, const cJSON *row, const cJSON *fields,
                     int approve, int reviewer, const char *comment) {
     if (strcmp(text(row, "status"), "pending")) return conflict(r);
@@ -455,7 +475,10 @@ static int conclude(Request *r, const cJSON *row, const cJSON *fields,
                     " reviewer_id,approved_question_id) SELECT id,attempt,status,student_id,reviewer_id,"
                     " approved_question_id FROM submissions WHERE id=?")) return 500;
     sqlite3_bind_int(st, 1, number(row, "id"));
-    return changed(st) ? 200 : 500;
+    if (!changed(st)) return 500;
+    notify_review(r->db, number(row, "student_id"), number(row, "id"), number(row, "attempt"),
+                  approve, qid, comment);
+    return 200;
 }
 
 static int submit(Request *r, const cJSON *old) {
