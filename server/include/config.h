@@ -20,6 +20,10 @@
  * T1-A：不再持有全局共享连接——业务函数一律通过参数接收每请求
  * 独占连接（db_acquire/db_release 借还，见 db_pool.h）。 */
 typedef struct {
+    int ai_streams; /* AI_TRANSPORT=http|streams; durable queue when streams */
+    int ai_job_limit;
+    int ai_lease_seconds;
+    const char *ai_master_key_id;
     int ai_proxy_concurrency; /* AI_PROXY_CONCURRENCY: 1..256, default 32 */
     int ai_proxy_queue_limit; /* AI_PROXY_QUEUE_LIMIT: 0..4096, default 64 */
     int ai_proxy_workers; /* AI_PROXY_WORKERS: 1..32, default 2, finalization */

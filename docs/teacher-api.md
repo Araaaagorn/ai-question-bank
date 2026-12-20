@@ -58,3 +58,7 @@ Pi应只监听127.0.0.1并使用独立AI_SERVICE_TOKEN；跨主机必须用TLS�
 学生可读题目范围沿用题库现有规则，本模块不额外建立师生、班级、课程关系，不声称限制所有题目读取。未实现多个API、学生捐赠、供应商余额、计费、教师总额度、逐学生自定义额度和持久化对话。后续可将当前teacher_id唯一配置扩展成多记录，本阶段不开放。
 
 设计依据：[OpenSSL AEAD接口](https://docs.openssl.org/3.0/man3/EVP_EncryptInit/)、[SQLite事务](https://www.sqlite.org/lang_transaction.html)。
+
+## 参数、供应商与恢复扩展
+
+教师Key接口保持兼容；温度、输出、模板、题目覆盖改用独立AI配置接口，避免更新参数时重新提交Key。详见 [ai-platform-api.md](ai-platform-api.md)。主密钥版本AI_MASTER_KEY_ID区别于凭据version；一致备份和恢复见 [ai-recovery-drill.md](ai-recovery-drill.md)。

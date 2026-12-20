@@ -175,3 +175,11 @@ C从进程环境或server/.env读取AI_CONNECT_TIMEOUT_MS（默认500）和AI_RE
 总请求超时包含连接阶段；两项独立校验，连接阶段受两者较小值约束。这些设置只控制C提交/查询/取消内部HTTP请求，与Pi后台模型任务的AI_TIMEOUT_MS不同，不能用延长内部HTTP超时来延长模型推理时间。C当前是单轮询线程；大幅提高内部超时会延长故障期间其他请求等待时间，应按部署延迟保守调整。
 
 C标准错误日志以[ai-client]标识分类：connect_failed表示无法连接/解析内部服务；request_timeout表示内部HTTP超时；transport_failed表示其他传输故障；internal_auth_failed表示Pi返回HTTP401，应核对C/Pi两侧AI_SERVICE_TOKEN。仅记录固定分类、curl数字错误码或HTTP401，不记录URL、请求头、token、用户输入或上游响应。内部401即使响应非JSON也转为脱敏503 AI_SERVICE_UNAVAILABLE；连接失败仍503，超时仍504 AI_SERVICE_TIMEOUT。公共API字段及前端1.2契约不变。
+
+## Streams与平台参数
+
+AI_REDIS_URL启用消费组；AI_CONTROL_URLS指定多个C实例。任务/上下文由C数据库保存，worker不能直接读取数据库或向Stream发送Key。参数、成本路由、B2结算和已发送请求不盲重试的边界见 [交付文档](../docs/ai-platform-delivery.md)。测试执行dist/test/*.test.js。
+
+### 上下文预算
+
+内存会话和Streams执行统一最多1MiB序列化JSON（UTF-8字节）、12轮成功提问，工具调用对不截断。worker完成前检查同一预算；超限返回CONVERSATION_LIMIT，不覆盖原成功历史。它独立于公开HTTP请求64KiB上限。

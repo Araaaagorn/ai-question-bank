@@ -159,9 +159,18 @@ const QuestionSubmitPage = (() => {
         } else if (!submission && $('qsTeacher').value) {
           payload.target_teacher_id = Number($('qsTeacher').value);
         }
-        result = submission
-          ? await API.resubmit(submission.id, { ...payload, attempt: submission.attempt })
-          : await API.createSubmission(payload);
+        const send = () => submission
+          ? API.resubmit(submission.id, { ...payload, attempt: submission.attempt })
+          : API.createSubmission(payload);
+        try { result = await send(); }
+        catch (error) {
+          const safety = error.details?.safety;
+          if (error.code !== 'DUPLICATE_WARNING' || !safety?.confirmation || !active(state)) throw error;
+          const candidates = (safety.candidates || []).map(q => `#${q.question_id} ${q.content}`).join('\n');
+          if (!window.confirm('发现相似题目：\n' + candidates + '\n仍要提交本次内容吗？')) throw new Error('已取消提交，可修改内容后重试。');
+          payload.duplicate_confirmation = safety.confirmation;
+          result = await send();
+        }
       }
       if (!active(state)) return;
       const s = result.submission;

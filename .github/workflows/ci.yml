@@ -13,8 +13,8 @@ jobs:
     name: server
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "24.19.0"
           cache: npm
@@ -22,7 +22,7 @@ jobs:
       - name: Pi 依赖安装、类型检查和单元测试
         run: make -C ai-service install lint test
       - name: 安装系统依赖
-        run: sudo apt-get update && sudo apt-get install -y libmicrohttpd-dev libcurl4-openssl-dev libsqlite3-dev libargon2-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libmicrohttpd-dev libcurl4-openssl-dev libsqlite3-dev libargon2-dev libssl-dev redis-server nginx
       - name: 静态检查（-fsyntax-only）
         run: make -C server lint
       - name: 构建（gcc -Wall -Wextra）
@@ -36,8 +36,8 @@ jobs:
     name: web
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: 前端语法检查与 stub 测试
