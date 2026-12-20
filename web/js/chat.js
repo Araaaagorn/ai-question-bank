@@ -23,6 +23,12 @@ const ChatPage = (() => {
   /* AI 权限状态 */
   let aiAccess = null;
 
+  /* C3：分支状态。forkParentId 非空时，下一条提问从该节点分叉。 */
+  let forkParentId = null;
+  let treeNodes = [];
+  let treeConversationId = null;
+  let treeHidden = false;
+
   /* ── UI 辅助 ── */
   function getModeLabel(mode) {
     return { solve: '完整讲解', hint: '分层提示', review: '错因分析' }[mode] || mode;
@@ -128,11 +134,26 @@ const ChatPage = (() => {
     /* 旧任务被 abort 后不会走 finally 恢复 UI，这里必须重新放开输入态，
      * 否则「提问后立刻切题」会让新题的输入框一直禁用。 */
     setInputsEnabled(true);
+    /* 分支面板按会话隔离：换题必须清空，否则会把上一题的节点带过来。 */
+    forkParentId = null;
+    treeNodes = [];
+    treeConversationId = null;
+    renderTree();
+    renderForkHint();
+    const treeStatus = $('chatTreeStatus');
+    if (treeStatus) treeStatus.textContent = '提问成功后自动加载本题对话树';
+    setQuotaText('');
 
     // 默认模式
     currentMode = 'solve';
     $('chatMode').value = currentMode;
     syncReviewInput();
+    /* 同一页面内回到已提问过的题目：直接恢复该会话的节点树。 */
+    const existing = conversations.get(currentQuestionId + ':' + currentMode);
+    if (existing) {
+      treeConversationId = existing;
+      loadTree(existing);
+    }
 
     updateUserInfo();
     loadQuestionDetail(currentQuestionId);
@@ -275,6 +296,7 @@ const ChatPage = (() => {
     const askedMode = currentMode;
     const conversationKey = getConversationKey();
     const conversationId = conversations.get(conversationKey) || null;
+    const askedParent = forkParentId;
 
     const myController = new AbortController();
     activeController = myController;
@@ -284,6 +306,7 @@ const ChatPage = (() => {
         questionId: askedQuestionId,
         message: text,
         conversationId: conversationId,
+        parentNodeId: askedParent || undefined,
         mode: askedMode,
         studentAnswer: studentAnswer,
         signal: myController.signal,
@@ -297,10 +320,20 @@ const ChatPage = (() => {
 
       removeMessage(loadingId);
       addMessage('ai', result.reply || '（无回复）');
+      addMessage('meta', formatUsage(result));
 
       if (result.conversation_id) {
         setConversationId(result.conversation_id, conversationKey);
+        treeConversationId = result.conversation_id;
       }
+      /* 本次提问已被写入节点树；清掉 fork 选择，避免下一次误挂到同一父节点。 */
+      if (currentQuestionId === askedQuestionId) {
+        forkParentId = null;
+        renderForkHint();
+        if (treeConversationId) await loadTree(treeConversationId);
+      }
+      await refreshQuotaLine();
+      if (currentQuestionId === askedQuestionId) refreshAiAccess(true);
 
       if (!chatMockNoticeShown && API.isChatMocked && API.isChatMocked()) {
         chatMockNoticeShown = true;
@@ -360,6 +393,19 @@ const ChatPage = (() => {
     } else if (e.status === 502 || e.status === 503 || e.status === 504) {
       /* nginx 代理层错误：后端不可达或过载（与后端自身的业务错误区分开） */
       message = '服务暂时不可用（网关 ' + e.status + '），请稍后重试。';
+    } else if (e.code === 'CONVERSATION_NOT_FOUND' || e.code === 'JOB_NOT_FOUND') {
+      /* Pi 的 TTL 到期或服务重启：会话已不可恢复，本地映射作废，下次提问重新开始。 */
+      conversations.delete(getConversationKey());
+      message = '该会话已过期，已重新开始新的对话。';
+      addMessage('system', '对话失败：' + message);
+      refreshAiAccess(true);
+      return;
+    } else if (e.code === 'NODE_NOT_FOUND') {
+      forkParentId = null;
+      renderForkHint();
+      message = '所选分支节点不存在或不属于当前会话，请重新选择。';
+    } else if (e.code === 'CONVERSATION_TOO_LONG') {
+      message = '该分支上下文过长，请从更近的节点继续追问。';
     } else if (e.status === 401 || e.code === 'UNAUTHORIZED') {
       message = '登录已过期，请重新登录。';
     }
@@ -393,10 +439,206 @@ const ChatPage = (() => {
     if (el) el.remove();
   }
 
+  /* ── C1 计量 ── */
+
+  function formatUsage(result) {
+    const usage = result && result.usage;
+    if (!usage || typeof usage !== 'object') return '本次未提供计量信息（模型/Token）';
+    const parts = [];
+    parts.push('模型：' + (result.model || '未提供'));
+    const input = Number(usage.input_tokens);
+    const output = Number(usage.output_tokens);
+    const calls = Number(usage.model_calls);
+    parts.push('输入 ' + (Number.isFinite(input) ? input : '—') +
+               ' / 输出 ' + (Number.isFinite(output) ? output : '—') + ' tokens');
+    if (Number.isFinite(calls)) parts.push('模型调用 ' + calls + ' 次');
+    if (Number.isFinite(Number(usage.tool_calls)) && Number(usage.tool_calls) > 0) {
+      parts.push('工具调用 ' + Number(usage.tool_calls) + ' 次');
+    }
+    return parts.join(' · ');
+  }
+
+  function setQuotaText(text) {
+    const el = $('chatQuota');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('hidden', !text);
+  }
+
+  async function refreshQuotaLine() {
+    if (typeof API.myQuota !== 'function') return;
+    try {
+      const quota = await API.myQuota();
+      const teacherId = aiAccess && aiAccess.teacher_id;
+      const mine = (quota.teachers || []).find(t => t.teacher_id === teacherId) ||
+                   (quota.teachers || [])[0];
+      if (!mine) { setQuotaText(''); return; }
+      setQuotaText('今日额度：剩余 ' + mine.remaining + '/' + mine.limit +
+                   (mine.reset_at ? '（' + mine.reset_at + ' 重置）' : ''));
+      if (aiAccess) {
+        aiAccess.quota = {
+          applies: true, limit: mine.limit, used: mine.used,
+          remaining: mine.remaining, reset_at: mine.reset_at
+        };
+        renderAiAccess();
+      }
+    } catch (e) {
+      setQuotaText('额度刷新失败：' + (e.message || '未知错误'));
+    }
+  }
+
+  /* ── C3 对话树 ── */
+
+  async function loadTree(conversationId) {
+    if (typeof API.conversationNodes !== 'function') return;
+    const statusEl = $('chatTreeStatus');
+    try {
+      const data = await API.conversationNodes(conversationId);
+      treeNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      treeConversationId = conversationId;
+      if (statusEl) {
+        statusEl.textContent = treeNodes.length
+          ? '共 ' + treeNodes.length + ' 个节点，点「分叉」可从该节点继续追问'
+          : '暂无节点';
+      }
+      renderTree();
+    } catch (e) {
+      if (statusEl) statusEl.textContent = '加载对话树失败：' + (e.message || '未知错误');
+    }
+  }
+
+  function nodeDepth(node, byId) {
+    let depth = 0;
+    let current = node;
+    while (current && current.parent_id && byId.has(current.parent_id) && depth < 64) {
+      depth++;
+      current = byId.get(current.parent_id);
+    }
+    return depth;
+  }
+
+  function renderTree() {
+    const body = $('chatTreeBody');
+    if (!body) return;
+    body.innerHTML = '';
+    if (!treeNodes.length) {
+      const empty = document.createElement('p');
+      empty.className = 'chat-tree-empty';
+      empty.textContent = '本题还没有可展示的节点。';
+      body.appendChild(empty);
+      return;
+    }
+    const keyword = ($('chatTreeSearch') && $('chatTreeSearch').value || '').trim();
+    const byId = new Map(treeNodes.map(node => [node.id, node]));
+    let shown = 0;
+    treeNodes.forEach((node) => {
+      if (keyword && !String(node.content || '').includes(keyword)) return;
+      shown++;
+      const row = document.createElement('div');
+      row.className = 'chat-tree-row' + (node.role === 'assistant' ? ' assistant' : '') +
+                      (node.is_recommended ? ' recommended' : '');
+      row.style.marginLeft = Math.min(nodeDepth(node, byId), 8) * 16 + 'px';
+      row.dataset.nodeId = String(node.id);
+
+      const label = document.createElement('span');
+      label.className = 'chat-tree-label';
+      const excerpt = String(node.content || '').replace(/\s+/g, ' ').slice(0, 42);
+      label.textContent = (node.role === 'assistant' ? '助手' : '学生') + '：' + excerpt +
+        (node.is_recommended ? ' ★推荐' : '') + (node.awaiting_reply ? '（等待回复）' : '');
+      row.appendChild(label);
+
+      const jump = document.createElement('button');
+      jump.className = 'btn btn-sm btn-secondary';
+      jump.textContent = '定位';
+      jump.onclick = () => locateNode(node);
+      row.appendChild(jump);
+
+      const fork = document.createElement('button');
+      fork.className = 'btn btn-sm btn-secondary';
+      fork.textContent = '分叉';
+      fork.onclick = () => selectFork(node);
+      row.appendChild(fork);
+
+      if (node.role === 'assistant') {
+        const star = document.createElement('button');
+        star.className = 'btn btn-sm btn-secondary';
+        star.textContent = node.is_recommended ? '取消推荐' : '设为推荐';
+        star.onclick = () => toggleRecommend(node);
+        row.appendChild(star);
+      }
+      body.appendChild(row);
+    });
+    if (!shown) {
+      const empty = document.createElement('p');
+      empty.className = 'chat-tree-empty';
+      empty.textContent = '没有匹配「' + keyword + '」的节点。';
+      body.appendChild(empty);
+    }
+  }
+
+  function locateNode(node) {
+    const target = String(node.content || '').trim().slice(0, 40);
+    if (!target) return;
+    const children = $('chatMessages').children || [];
+    for (const child of children) {
+      if ((child.textContent || '').indexOf(target) !== -1) {
+        child.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        child.classList.add('msg-flash');
+        setTimeout(() => child.classList.remove('msg-flash'), 1200);
+        return;
+      }
+    }
+    addMessage('system', '该节点不在当前消息区（可能是关闭页面前的历史），已在树中定位。');
+  }
+
+  function selectFork(node) {
+    forkParentId = node.id;
+    renderForkHint();
+  }
+
+  function renderForkHint() {
+    const hint = $('chatForkHint');
+    if (!hint) return;
+    if (!forkParentId) {
+      hint.classList.add('hidden');
+      hint.textContent = '';
+      return;
+    }
+    const parent = treeNodes.find(node => node.id === forkParentId);
+    hint.classList.remove('hidden');
+    hint.textContent = '将从「' + (parent ? String(parent.content || '').slice(0, 30) : '#' + forkParentId) +
+      '」分叉（只继承根到该节点的上下文）。点这里取消。';
+    hint.onclick = () => { forkParentId = null; renderForkHint(); };
+    const input = $('chatInput');
+    if (input) input.focus();
+  }
+
+  async function toggleRecommend(node) {
+    try {
+      await API.recommendNode(node.id, !node.is_recommended);
+      node.is_recommended = !node.is_recommended;
+      renderTree();
+    } catch (e) {
+      addMessage('system', '推荐标记失败：' + (e.message || '未知错误'));
+    }
+  }
+
+  function toggleTree() {
+    treeHidden = !treeHidden;
+    const body = $('chatTreeBody');
+    const search = $('chatTreeSearch');
+    if (body) body.classList.toggle('hidden', treeHidden);
+    if (search) search.classList.toggle('hidden', treeHidden);
+    const toggle = $('chatTreeToggle');
+    if (toggle) toggle.textContent = treeHidden ? '展开' : '折叠';
+  }
+
   return {
     show,
     sendMessage,
     cancel,
+    renderTree,
+    toggleTree,
     onModeChange,
     retryDetail: () => loadQuestionDetail(currentQuestionId),
     resetConversations

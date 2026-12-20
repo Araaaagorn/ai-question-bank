@@ -15,6 +15,11 @@ typedef struct {
     char path[96];
     char *payload;
     sqlite3_int64 charge_id;
+    /* C2/C3：任务成功/失败后按这三项落 conversation_nodes。
+     * message 与 payload 分开持有，payload 会被置零清洗，message 不承载密钥。 */
+    int question_id;
+    sqlite3_int64 parent_node_id;
+    char *message;
 } ChatProxyRequest;
 
 /* Prepares an immutable internal request. Validation failures are replied to

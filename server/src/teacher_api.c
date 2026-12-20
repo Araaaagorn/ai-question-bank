@@ -9,6 +9,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include "teacher_api.h"
+#include "conversations.h"
 #include "account_identity.h"
 
 #define UNAVAILABLE "AI_API_UNAVAILABLE"
@@ -278,6 +279,25 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
         if (sqlite3_step(s)!=SQLITE_DONE) { error=UNAVAILABLE; goto done; }
         execution->charge_id=sqlite3_last_insert_rowid(db); used++;
         sqlite3_finalize(s); s=NULL;
+        /* C5 额度预警：与扣减同事务，80% 与用尽各投递一次，按天去重。
+         * 预警只是提示，不影响本次请求（本次额度已经成功扣减）。 */
+        {
+            int percent = used * 100 / cfg->ai_student_daily_limit;
+            if (percent >= 80) {
+                char key[96], content[256];
+                snprintf(key, sizeof(key), "quota:%d:%d:%lld:%s", user, teacher,
+                         (long long)day, percent >= 100 ? "used_up" : "warning");
+                snprintf(content, sizeof(content),
+                         percent >= 100 ? "今日 AI 额度已用完（%d/%d），次日 00:00 重置。"
+                                        : "今日 AI 额度已使用 %d/%d，剩余 %d 次。",
+                         used, cfg->ai_student_daily_limit,
+                         used < cfg->ai_student_daily_limit ? cfg->ai_student_daily_limit - used : 0);
+                if (notifications_create(db, user, "quota_warning", key,
+                                         percent >= 100 ? "AI 额度已用尽" : "AI 额度提醒",
+                                         content, "/#me") != 0)
+                    fprintf(stderr, "[teacher-api] notify_failed\n");
+            }
+        }
     }
     *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,NULL);
     if (!*access) { error=UNAVAILABLE; goto done; }

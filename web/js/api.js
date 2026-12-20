@@ -1407,15 +1407,64 @@ const API = (() => {
     /** 发送对话 POST /chat（v1.2 异步任务，自动轮询）
      * opts: { questionId, message, conversationId, mode, studentAnswer, onStatus, signal } */
     chat(opts) {
-      const { questionId, message, conversationId, mode, studentAnswer, onStatus, signal } = opts || {};
-      return withFallback(
+      const { questionId, message, conversationId, parentNodeId, mode, studentAnswer, onStatus, signal } = opts || {};
+      /* 聊天接口已上线：404/409 是真实的会话过期或分支冲突，不能被演示数据掩盖，
+       * 只有网络不可达（file:// 或后端未启动）才回退。 */
+      return withOfflineFallback(
         () => PiChatClient.sendPiChat({
-          questionId, message, conversationId, token: getToken(),
+          questionId, message, conversationId, parentNodeId, token: getToken(),
           mode, studentAnswer, onStatus,
           signal
         }),
-        () => mockChat(questionId, message, { mode, onStatus }),
-        () => { chatMocked = true; }
+        () => { chatMocked = true; return mockChat(questionId, message, { mode, onStatus }); }
+      );
+    },
+
+    /** 对话节点树 GET /conversations/{id}/nodes（C3） */
+    conversationNodes(id) {
+      return withOfflineFallback(
+        () => request('GET', '/conversations/' + encodeURIComponent(id) + '/nodes'),
+        () => ({ conversation_id: id, nodes: [], edges: [] })
+      );
+    },
+
+    /** 推荐标记 PUT /conversation-nodes/{id}（C3） */
+    recommendNode(id, value) {
+      return withOfflineFallback(
+        () => request('PUT', '/conversation-nodes/' + encodeURIComponent(id), { is_recommended: !!value }),
+        () => ({ id, is_recommended: !!value })
+      );
+    },
+
+    /** 本人额度 GET /me/quota（C1/C4） */
+    myQuota() {
+      return withOfflineFallback(
+        () => request('GET', '/me/quota'),
+        () => ({ limit: 20, reset_at: '', timezone: 'Asia/Shanghai', teachers: [] })
+      );
+    },
+
+    /** 本人学习记录与投稿 GET /me/activity（C4） */
+    myActivity() {
+      return withOfflineFallback(
+        () => request('GET', '/me/activity'),
+        () => ({ questions: [], submissions: [], ai_calls_today: 0 })
+      );
+    },
+
+    /** 通知列表 GET /notifications（C5） */
+    notifications() {
+      return withOfflineFallback(
+        () => request('GET', '/notifications'),
+        () => ({ items: [], unread: 0 })
+      );
+    },
+
+    /** 标记已读 POST /notifications/read（C5） */
+    markNotifications(payload) {
+      return withOfflineFallback(
+        () => request('POST', '/notifications/read', payload),
+        () => ({ updated: 0 })
       );
     },
 

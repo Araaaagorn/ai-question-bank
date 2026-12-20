@@ -14,6 +14,10 @@ export interface Execution {
   api_key: string;
   model: string;
 }
+export interface HistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
 export interface Parameters {
   credential_env?: string;
   cost_models?: { provider: string; model: string; maximum_amount: number }[];
@@ -31,6 +35,8 @@ export interface Submission {
   conversation_id?: string;
   mode?: TeachingMode;
   student_answer?: string;
+  /** C3 分叉：根到父节点的成功消息路径。仅在与 conversation_id 同时出现时有效。 */
+  history?: HistoryMessage[];
 }
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -55,7 +61,7 @@ function onlyKeys(value: Record<string, unknown>, allowed: string[]): boolean {
 
 export function parseSubmission(value: unknown): Submission {
   const fail = () => { throw new ApiError(400, 'INVALID_REQUEST', '请求字段或格式不正确'); };
-  if (!record(value) || !onlyKeys(value, ['user_id', 'question', 'message', 'conversation_id', 'mode', 'student_answer', 'execution', 'parameters']) ||
+  if (!record(value) || !onlyKeys(value, ['user_id', 'question', 'message', 'conversation_id', 'mode', 'student_answer', 'execution', 'parameters', 'history']) ||
       !positive(value.user_id) || !text(value.message, 4000)) return fail();
   if (value.mode !== undefined && (typeof value.mode !== 'string' || !['solve', 'hint', 'review'].includes(value.mode))) return fail();
   if (value.student_answer !== undefined && !text(value.student_answer, 4000)) return fail();
@@ -92,5 +98,18 @@ export function parseSubmission(value: unknown): Submission {
       !question.knowledge_points.every(point => text(point, 200))) return fail();
   if (value.conversation_id !== undefined &&
       (typeof value.conversation_id !== 'string' || !uuidPattern.test(value.conversation_id))) return fail();
+  if (value.history !== undefined) {
+    /* 分叉历史必须挂在已有会话上：没有 conversation_id 的 history 无法归属。 */
+    if (value.conversation_id === undefined || !Array.isArray(value.history) ||
+        value.history.length > 24) return fail();
+    let bytes = 0;
+    for (const item of value.history) {
+      if (!record(item) || !onlyKeys(item, ['role', 'content']) ||
+          (item.role !== 'user' && item.role !== 'assistant') ||
+          !text(item.content, 8000)) return fail();
+      bytes += item.content.length;
+    }
+    if (bytes > 64000) return fail();
+  }
   return structuredClone(value) as unknown as Submission;
 }

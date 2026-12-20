@@ -22,7 +22,8 @@
       <a class="btn btn-sm hidden" id="aiAdminNavBtn" href="#ai-admin">AI 运维与复核</a>
       <a class="btn btn-sm hidden" id="adminUsersNavBtn" href="#admin-users">用户管理</a>
       <a class="btn btn-sm hidden" id="auditLogsNavBtn" href="#audit-logs">审计日志</a>
-      <a class="btn btn-sm" id="profileNavBtn" href="#profile">个人中心</a>
+      <a class="btn btn-sm" id="profileNavBtn" href="#profile">账号设置</a>
+      <a class="btn btn-sm" id="meNavBtn" href="#me">个人中心</a>
       <button class="btn btn-sm" id="logoutBtn" onclick="app.logout()">退出</button>
     </div>
   </header>
@@ -444,6 +445,21 @@
       <!-- 对话区 -->
       <div id="chatMessages" class="chat-messages"></div>
 
+      <!-- C3 对话树：按 parent_node_id 折叠展示，可搜索、定位、分叉与推荐 -->
+      <section id="chatTreePanel" class="chat-tree-panel">
+        <div class="chat-tree-head">
+          <strong>对话树</strong>
+          <span id="chatTreeStatus" class="chat-tree-status">提问成功后自动加载本题对话树</span>
+          <button class="btn btn-sm btn-secondary" id="chatTreeToggle" type="button"
+                  onclick="app.toggleChatTree()">折叠</button>
+        </div>
+        <input type="text" id="chatTreeSearch" class="chat-tree-search"
+               placeholder="搜索节点内容（回车过滤）" oninput="app.renderChatTree()" />
+        <div id="chatTreeBody" class="chat-tree-body"></div>
+        <div id="chatForkHint" class="chat-fork-hint hidden"></div>
+      </section>
+
+      <div id="chatQuota" class="chat-quota hidden"></div>
       <div id="aiAccessStatus" class="ai-access-status hidden"></div>
 
       <div class="chat-input-bar">
@@ -652,6 +668,56 @@
     </div>
   </div>
 
+  <!-- ====== 个人中心（C4：学习记录 + 额度 + 投稿 + 通知） ====== -->
+  <div id="page-me" class="page hidden">
+    <div class="container">
+      <div class="chat-header">
+        <button class="btn btn-sm" onclick="app.navigate('#questions')">← 返回列表</button>
+        <h2>个人中心</h2>
+      </div>
+      <div id="meLoading" class="loading">加载中...</div>
+      <div id="meError" class="error-box hidden">
+        <span id="meErrorText"></span>
+        <button class="btn btn-sm btn-secondary" onclick="MePage.reload()">重试</button>
+      </div>
+
+      <section class="me-section">
+        <div class="me-section-head">
+          <h3>我的额度</h3>
+          <button class="btn btn-sm btn-secondary" onclick="MePage.reloadQuota()">刷新</button>
+        </div>
+        <div id="meQuota" class="me-quota"></div>
+      </section>
+
+      <section class="me-section">
+        <div class="me-section-head">
+          <h3>通知 <span id="meUnread" class="me-badge hidden">0</span></h3>
+          <div>
+            <button class="btn btn-sm btn-secondary" onclick="MePage.markAllRead()">全部已读</button>
+          </div>
+        </div>
+        <div id="meNotifications" class="me-notifications"></div>
+      </section>
+
+      <section class="me-section">
+        <div class="me-section-head"><h3>学习记录</h3></div>
+        <div id="meQuestions" class="me-activity"></div>
+      </section>
+
+      <section class="me-section">
+        <div class="me-section-head"><h3>我的投稿</h3></div>
+        <div id="meSubmissions" class="me-activity"></div>
+      </section>
+
+      <section class="me-section">
+        <div class="me-section-head"><h3>快捷入口</h3></div>
+        <div class="me-links">
+          <a class="btn btn-sm btn-secondary" href="#profile">账号资料与密码</a>
+          <a class="btn btn-sm btn-secondary" href="#submissions">我的投稿</a>
+          <a class="btn btn-sm btn-secondary" href="#questions">去提问</a>
+        </div>
+      </section>
+    </div>
 
   <div id="page-ai-platform" class="page hidden">
     <p id="aiPlatformMessage" role="status"></p>
@@ -700,6 +766,7 @@
   <script src="/js/teacher-api.js"></script>
   <script src="/js/accounts.js"></script>
   <script src="/js/chat.js"></script>
+  <script src="/js/me.js"></script>
   <script src="/js/ai-platform.js"></script>
   <script src="/js/app.js"></script>
 </body>

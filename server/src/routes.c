@@ -32,6 +32,7 @@
 #include "kv_store.h"
 #include "questions.h"
 #include "submissions.h"
+#include "conversations.h"
 #include "exams.h"
 #include "export.h"
 #include "export_job.h"
@@ -1673,7 +1674,8 @@ static int chat_fields_valid(cJSON *root) {
     for (cJSON *field = root->child; field != NULL; field = field->next) {
         if (strcmp(field->string, "question_id") != 0 && strcmp(field->string, "message") != 0 &&
             strcmp(field->string, "conversation_id") != 0 && strcmp(field->string, "mode") != 0 &&
-            strcmp(field->string, "student_answer") != 0) return 0;
+            strcmp(field->string, "student_answer") != 0 &&
+            strcmp(field->string, "parent_node_id") != 0) return 0;
         for (cJSON *previous = root->child; previous != field; previous = previous->next) {
             if (strcmp(previous->string, field->string) == 0) return 0;
         }
@@ -1683,8 +1685,12 @@ static int chat_fields_valid(cJSON *root) {
     cJSON *conversation = cJSON_GetObjectItemCaseSensitive(root, "conversation_id");
     cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
     cJSON *answer = cJSON_GetObjectItemCaseSensitive(root, "student_answer");
+    cJSON *parent = cJSON_GetObjectItemCaseSensitive(root, "parent_node_id");
     if (!cJSON_IsNumber(id) || id->valueint <= 0 || (double)id->valueint != id->valuedouble ||
         !chat_text_valid(message)) return 0;
+    /* 分叉起点：正整数节点 id；跨用户/跨题/跨会话由 conversation_history 返回 404。 */
+    if (parent != NULL && (!cJSON_IsNumber(parent) || parent->valuedouble < 1 ||
+        (double)(sqlite3_int64)parent->valuedouble != parent->valuedouble)) return 0;
     if (mode != NULL && (!cJSON_IsString(mode) ||
         (strcmp(mode->valuestring, "solve") != 0 && strcmp(mode->valuestring, "hint") != 0 &&
          strcmp(mode->valuestring, "review") != 0))) return 0;
@@ -1743,18 +1749,46 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
             return chat_error(conn, 400, "INVALID_REQUEST", "请求字段或格式不正确");
         }
         int question_id = cJSON_GetObjectItemCaseSensitive(input, "question_id")->valueint;
+        cJSON *conversation = cJSON_GetObjectItemCaseSensitive(input, "conversation_id");
+        cJSON *parent_field = cJSON_GetObjectItemCaseSensitive(input, "parent_node_id");
+        sqlite3_int64 parent_node = parent_field != NULL ? (sqlite3_int64)parent_field->valuedouble : 0;
+        if (parent_node > 0 && conversation == NULL) {
+            cJSON_Delete(input);
+            return chat_error(conn, 400, "INVALID_REQUEST", "分叉需要同时提供 conversation_id");
+        }
+        /* 消息单独持有一份：payload 回包后会被清洗，落库仍需原文。 */
+        char *owned_message = strdup(cJSON_GetObjectItemCaseSensitive(input, "message")->valuestring);
+        if (owned_message == NULL) {
+            cJSON_Delete(input); return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        }
         if (db == NULL || access(cfg->db_path, R_OK) != 0) {
-            cJSON_Delete(input); return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
+            free(owned_message); cJSON_Delete(input);
+            return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
         }
         cJSON *source = NULL;
         if (question_read(db, question_id, &source, NULL, NULL) == 500) {
-            cJSON_Delete(input);
+            free(owned_message); cJSON_Delete(input);
             return chat_error(conn, 500, "INTERNAL_ERROR", "题目读取失败");
         }
         cJSON *status = source != NULL ? cJSON_GetObjectItemCaseSensitive(source, "status") : NULL;
         if (source == NULL || (cJSON_IsString(status) && strcmp(status->valuestring, "active") != 0)) {
-            cJSON_Delete(source); cJSON_Delete(input);
+            free(owned_message); cJSON_Delete(source); cJSON_Delete(input);
             return chat_error(conn, 404, "QUESTION_NOT_FOUND", "题目不存在或不可用");
+        }
+        /* C3：分叉只继承根到父节点这一条路径，且必须先通过归属校验。
+         * 校验失败一律 404（不泄露节点是否存在），路径过长返回 409。 */
+        cJSON *history = NULL;
+        if (parent_node > 0) {
+            int history_status = 0;
+            history = conversation_history(db, session->user_id, conversation->valuestring,
+                                           question_id, parent_node, &history_status);
+            if (history == NULL) {
+                free(owned_message); cJSON_Delete(source); cJSON_Delete(input);
+                if (history_status == 409)
+                    return chat_error(conn, 409, "CONVERSATION_TOO_LONG",
+                                      "该分支上下文过长，请从更近的节点继续追问");
+                return chat_error(conn, 404, "NODE_NOT_FOUND", "分支节点不存在或不属于当前会话");
+            }
         }
         cJSON *request = cJSON_CreateObject();
         cJSON *question = request != NULL ? cJSON_AddObjectToObject(request, "question") : NULL;
@@ -1769,8 +1803,12 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
         }
         cJSON *message = cJSON_GetObjectItemCaseSensitive(input, "message");
         if (valid && cJSON_AddStringToObject(request, "message", message->valuestring) == NULL) valid = 0;
-        cJSON *conversation = cJSON_GetObjectItemCaseSensitive(input, "conversation_id");
         if (valid && conversation != NULL && cJSON_AddStringToObject(request, "conversation_id", conversation->valuestring) == NULL) valid = 0;
+        /* 只在分叉时传 history：线性追问继续用 Pi 自己的会话上下文，行为不变。 */
+        if (valid && history != NULL) {
+            if (!cJSON_AddItemToObject(request, "history", history)) valid = 0;
+            else history = NULL;
+        }
         const char *teaching_fields[] = { "mode", "student_answer" };
         for (size_t i = 0; valid && i < sizeof(teaching_fields) / sizeof(teaching_fields[0]); i++) {
             cJSON *value = cJSON_GetObjectItemCaseSensitive(input, teaching_fields[i]);
@@ -1804,6 +1842,7 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
             cJSON *access=NULL;
             const char *code=teacher_api_resolve(cfg,db,session->user_id,session->role,question_id,1,&execution,&access);
             if (code) {
+                cJSON_Delete(history); free(owned_message);
                 cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
                 teacher_api_clear(&execution);
                 if (!strcmp(code,"AI_QUOTA_EXCEEDED") && access) {
@@ -1833,9 +1872,13 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
         teacher_api_clear_request(request);
         cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
         if (payload == NULL) {
+            cJSON_Delete(history); free(owned_message);
             if (teacher_api_refund(db,execution.charge_id)) fprintf(stderr,"[teacher-api] refund failed\n");
             teacher_api_clear(&execution); return chat_error(conn,500,"INTERNAL_ERROR","题目读取失败");
         }
+        out->question_id = question_id;
+        out->parent_node_id = parent_node;
+        out->message = owned_message;
     } else {
         const char *job_id = url + sizeof("/api/v1/chat/") - 1;
         if (!chat_uuid_valid(job_id)) return chat_error(conn, 404, "JOB_NOT_FOUND", "任务不存在或已过期");
@@ -1878,6 +1921,7 @@ static enum MHD_Result handle_chat(struct MHD_Connection *conn, const char *url,
                                     request.user_id, request.payload, &response);
     if (request.payload) OPENSSL_cleanse(request.payload, strlen(request.payload));
     cJSON_free(request.payload);
+    free(request.message);
     if (request.charge_id && route_chat_rejected(status, response) &&
         teacher_api_refund(db, request.charge_id))
         fprintf(stderr, "[teacher-api] refund failed\n");
@@ -1947,6 +1991,151 @@ static enum MHD_Result serve_static(struct MHD_Connection *conn, const char *url
     MHD_destroy_response(resp);
     free(data);
     return ret;
+}
+
+/* ── 对话树、通知与个人中心（工作包 C） ── */
+
+/* 所有入口共用：取 Bearer 会话，失败直接 401。 */
+static int conversation_session(struct MHD_Connection *conn, sqlite3 *db,
+                                const char *method, SessionInfo *out) {
+    if (db == NULL) return -1;
+    const char *auth = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Authorization");
+    if (session_lookup(db, extract_bearer_token(auth), out) != 0) return -1;
+    if (current_audit) current_audit->actor = out->user_id;
+    (void)method;
+    return 0;
+}
+
+static enum MHD_Result conversation_json(struct MHD_Connection *conn, unsigned int status,
+                                         cJSON *root) {
+    if (root == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+    enum MHD_Result result = reply_json(conn, status, json);
+    cJSON_free(json);
+    return result;
+}
+
+/* 严格解析 JSON 对象请求体：拒绝尾随内容与 \u0000。 */
+static cJSON *conversation_body(const char *body, size_t body_len) {
+    if (body == NULL) return NULL;
+    const char *end = NULL;
+    cJSON *input = cJSON_ParseWithLengthOpts(body, body_len + 1, &end, 1);
+    if (!cJSON_IsObject(input) || end != body + body_len || contains_null_escape(body, body_len)) {
+        cJSON_Delete(input);
+        return NULL;
+    }
+    return input;
+}
+
+/* GET /conversations/{uuid}/nodes
+ * PUT /conversation-nodes/{id}
+ * GET|POST /notifications[/read]
+ * GET /me/quota, GET /me/activity */
+static enum MHD_Result handle_conversations(struct MHD_Connection *conn, const char *url,
+                                            const char *method, const char *body,
+                                            size_t body_len, const AppConfig *cfg, sqlite3 *db) {
+    static const char conversations_prefix[] = "/api/v1/conversations/";
+    static const char nodes_prefix[] = "/api/v1/conversation-nodes/";
+
+    SessionInfo s_info;
+    if (conversation_session(conn, db, method, &s_info) != 0)
+        return chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期");
+    const int user_id = s_info.user_id;
+
+    if (strncmp(url, conversations_prefix, sizeof(conversations_prefix) - 1) == 0) {
+        if (strcmp(method, "GET") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 GET");
+        const char *conversation = url + sizeof(conversations_prefix) - 1;
+        const char *suffix = strstr(conversation, "/nodes");
+        char id[37];
+        if (suffix == NULL || strcmp(suffix, "/nodes") != 0 ||
+            (size_t)(suffix - conversation) != 36)
+            return chat_error(conn, 404, "CONVERSATION_NOT_FOUND", "会话不存在或已过期");
+        /* 先截断再校验：url 里 uuid 后面紧跟 /nodes，不能直接拿整段做格式判断。 */
+        memcpy(id, conversation, 36);
+        id[36] = '\0';
+        if (!chat_uuid_valid(id))
+            return chat_error(conn, 404, "CONVERSATION_NOT_FOUND", "会话不存在或已过期");
+        int status = 0;
+        cJSON *tree = conversation_tree(db, user_id, id, &status);
+        if (tree == NULL)
+            return status == 404
+                ? chat_error(conn, 404, "CONVERSATION_NOT_FOUND", "会话不存在或已过期")
+                : chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        return conversation_json(conn, 200, tree);
+    }
+
+    if (strncmp(url, nodes_prefix, sizeof(nodes_prefix) - 1) == 0) {
+        if (strcmp(method, "PUT") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 PUT");
+        const char *raw = url + sizeof(nodes_prefix) - 1;
+        char *end = NULL;
+        errno = 0;
+        long long node_id = strtoll(raw, &end, 10);
+        if (errno || end == raw || *end != '\0' || node_id <= 0)
+            return chat_error(conn, 404, "NODE_NOT_FOUND", "节点不存在");
+        cJSON *input = conversation_body(body, body_len);
+        cJSON *value = input != NULL ? cJSON_GetObjectItemCaseSensitive(input, "is_recommended") : NULL;
+        if (value == NULL || !cJSON_IsBool(value)) {
+            cJSON_Delete(input);
+            return chat_error(conn, 400, "INVALID_REQUEST", "is_recommended 必须是布尔值");
+        }
+        int status = 0;
+        int flag = cJSON_IsTrue(value) ? 1 : 0;
+        int rc = conversation_recommend(db, user_id, (sqlite3_int64)node_id, flag, &status);
+        cJSON_Delete(input);
+        if (rc != 0) {
+            if (status == 400) return chat_error(conn, 400, "NODE_NOT_ASSISTANT", "只有助手回复可以设为推荐");
+            return chat_error(conn, 404, "NODE_NOT_FOUND", "节点不存在");
+        }
+        cJSON *root = cJSON_CreateObject();
+        if (root == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        cJSON_AddNumberToObject(root, "id", (double)node_id);
+        cJSON_AddBoolToObject(root, "is_recommended", flag != 0);
+        return conversation_json(conn, 200, root);
+    }
+
+    if (strcmp(url, "/api/v1/notifications") == 0) {
+        if (strcmp(method, "GET") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 GET");
+        int status = 0;
+        cJSON *list = notifications_list(db, user_id, 0, 50, &status);
+        if (list == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        return conversation_json(conn, 200, list);
+    }
+
+    if (strcmp(url, "/api/v1/notifications/read") == 0) {
+        if (strcmp(method, "POST") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 POST");
+        cJSON *input = conversation_body(body, body_len);
+        if (input == NULL) return chat_error(conn, 400, "INVALID_REQUEST", "请求格式不正确");
+        int updated = 0, status = 0;
+        int rc = notifications_mark(db, user_id, input, &updated, &status);
+        cJSON_Delete(input);
+        if (rc != 0)
+            return status == 401 ? chat_error(conn, 401, "UNAUTHORIZED", "未登录或 token 已过期")
+                                 : chat_error(conn, 400, "INVALID_REQUEST", "ids 最多 100 条，或使用 all");
+        cJSON *root = cJSON_CreateObject();
+        if (root == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        cJSON_AddNumberToObject(root, "updated", updated);
+        return conversation_json(conn, 200, root);
+    }
+
+    if (strcmp(url, "/api/v1/me/quota") == 0) {
+        if (strcmp(method, "GET") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 GET");
+        int status = 0;
+        cJSON *quota = me_quota(db, user_id, cfg, &status);
+        if (quota == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        return conversation_json(conn, 200, quota);
+    }
+
+    if (strcmp(url, "/api/v1/me/activity") == 0) {
+        if (strcmp(method, "GET") != 0) return chat_error(conn, 405, "METHOD_NOT_ALLOWED", "仅支持 GET");
+        int status = 0;
+        cJSON *activity = me_activity(db, user_id, 20, &status);
+        if (activity == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
+        return conversation_json(conn, 200, activity);
+    }
+
+    return chat_error(conn, 404, "NOT_FOUND", "接口不存在");
 }
 
 /* ── 路由分发入口 ── */
@@ -2046,6 +2235,14 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
         strncmp(url, "/api/v1/questions/", sizeof("/api/v1/questions/") - 1) == 0) {
         return dispatch_audited(handle_questions, conn, url, method, body, body_len, cfg, db);
     }
+
+    if (!strncmp(url, "/api/v1/conversations/", sizeof("/api/v1/conversations/") - 1) ||
+        !strncmp(url, "/api/v1/conversation-nodes/", sizeof("/api/v1/conversation-nodes/") - 1) ||
+        strcmp(url, "/api/v1/notifications") == 0 ||
+        strcmp(url, "/api/v1/notifications/read") == 0 ||
+        strcmp(url, "/api/v1/me/quota") == 0 ||
+        strcmp(url, "/api/v1/me/activity") == 0)
+        return handle_conversations(conn, url, method, body, body_len, cfg, db);
 
     if (strcmp(url, "/api/v1/chat") == 0 ||
         strncmp(url, "/api/v1/chat/", sizeof("/api/v1/chat/") - 1) == 0) {

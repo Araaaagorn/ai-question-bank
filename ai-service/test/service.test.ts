@@ -140,6 +140,48 @@ test('Pi mock runs, returns text, and keeps follow-up history in the same conver
   });
 });
 
+test('branch history seeds only the new turn and rejects malformed forks', async () => {
+  await usingApp(config(), async base => {
+    const first = await request(base, '/internal/v1/jobs', 'POST', submission);
+    const root = await finish(base, first.body.job_id);
+    assert.match(root.reply, /第 1 轮/);
+
+    /* 分叉：历史折成一条转录消息注入，轮次从路径继续（合成消息 + 本次提问 = 2）。 */
+    const forked = await request(base, '/internal/v1/jobs', 'POST', {
+      ...submission, conversation_id: root.conversation_id, message: '分支追问',
+      history: [{ role: 'user', content: '根问题' }, { role: 'assistant', content: '根回答' }],
+    });
+    assert.equal(forked.status, 202);
+    const branch = await finish(base, forked.body.job_id);
+    assert.equal(branch.status, 'succeeded');
+    assert.match(branch.reply, /第 2 轮/);
+    assert.equal(branch.conversation_id, root.conversation_id);
+
+    /* 合成的历史前缀不写入会话，否则下一次线性追问会重复累计。 */
+    const follow = await request(base, '/internal/v1/jobs', 'POST', {
+      ...submission, conversation_id: root.conversation_id, message: '继续问',
+    });
+    const next = await finish(base, follow.body.job_id);
+    assert.equal(next.status, 'succeeded');
+    assert.match(next.reply, /第 2 轮/);
+
+    const noConversation = await request(base, '/internal/v1/jobs', 'POST', {
+      ...submission, history: [{ role: 'user', content: '孤立历史' }],
+    });
+    assert.equal(noConversation.status, 400);
+    const tooMany = await request(base, '/internal/v1/jobs', 'POST', {
+      ...submission, conversation_id: root.conversation_id,
+      history: Array.from({ length: 25 }, () => ({ role: 'user', content: '轮' })),
+    });
+    assert.equal(tooMany.status, 400);
+    const badRole = await request(base, '/internal/v1/jobs', 'POST', {
+      ...submission, conversation_id: root.conversation_id,
+      history: [{ role: 'system', content: '伪装系统消息' }],
+    });
+    assert.equal(badRole.status, 400);
+  });
+});
+
 test('internal auth, strict input, methods, JSON and body size failures are explicit', async () => {
   await usingApp(config(), async base => {
     assert.equal((await request(base, '/internal/v1/jobs', 'POST', submission, 1, null)).status, 401);
