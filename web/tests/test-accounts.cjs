@@ -127,12 +127,32 @@ async function profile() {
   checkRequest('PUT', '/me/profile', { name }, 'student-token');
   assert.equal(el('userInfo').textContent, name);
   assert.equal(api.getUser().name, name);
+  assert.equal(el('profileAvatar').value, 'books');
+  el('profileAvatar').value = 'rocket';
+  page.previewAvatar();
+  assert.equal(el('profileAvatarPreview').textContent, '🚀');
+  el('profileSubject').value = ' 数学 ';
+  el('profileBio').value = '字'.repeat(161);
+  await page.saveName(event);
+  assert.equal(requests.length, 2);
+  const extras = { avatar: 'rocket', subject: '数学', bio: '<img>我的目标' };
+  el('profileBio').value = extras.bio;
+  reply({ user: { ...student, name, ...extras } });
+  await page.saveName(event);
+  checkRequest('PUT', '/me/profile', { name, ...extras }, 'student-token');
+  assert.equal(el('profileBio').value, extras.bio);
+  assert.equal(el('profileBio').innerHTML, '');
+  assert.ok(!('bio' in api.getUser()) && !('subject' in api.getUser()) && !('avatar' in api.getUser()));
+  el('profileBio').value = '';
+  reply({user: {...student, name, ...extras, bio: ''}});
+  await page.saveName(event);
+  checkRequest('PUT', '/me/profile', {name, bio: ''}, 'student-token');
 
   el('oldPassword').value = 'old';
   el('newPassword').value = password;
   await page.changePassword(event);
   assert.match(el('passwordMsg').textContent, /不一致/);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 4);
   el('passwordConfirm').value = password;
   reply({ code: 'INVALID_OLD_PASSWORD' }, 401);
   await page.changePassword(event);
@@ -198,6 +218,7 @@ async function users() {
   reply({ user: admin });
   await page.detail(1);
   assert.ok(hidden('userOps') && !hidden('selfHint'));
+  assert.ok(hidden('freezeUser') && hidden('disablePermanently'));
   page.closeDetail();
   const stale = pending();
   const old = page.detail(1);
@@ -209,6 +230,34 @@ async function users() {
   checkRequest('GET', '/admin/users/3');
   assert.ok(!hidden('userOps') && el('userDialog').open);
   assert.match(el('userSummary').textContent, /同学/);
+  assert.ok(!hidden('freezeUser') && hidden('disablePermanently'));
+  const beforeCancel = requests.length;
+  window.confirm = () => false;
+  await page.freezeUser();
+  assert.equal(requests.length, beforeCancel);
+  window.confirm = () => true;
+  for (const permanent of [false, true]) {
+    reply({ user: { ...student, status: 'disabled', frozen_until: 1900000000 } });
+    reply(list);
+    await page.freezeUser();
+    assert.deepEqual(requests.at(-2).body, { freeze_hours: 24 });
+    assert.match(el('userSummary').textContent, /临时冻结至 .+/);
+    assert.ok(hidden('freezeUser') && !hidden('disablePermanently'));
+    assert.equal(el('toggleUser').textContent, '立即解冻');
+    if (permanent) {
+      reply({ user: { ...student, status: 'disabled' } });
+      reply(list);
+      await page.disablePermanently();
+      assert.deepEqual(requests.at(-2).body, { status: 'disabled' });
+      assert.ok(hidden('freezeUser') && hidden('disablePermanently'));
+      assert.match(el('userSummary').textContent, /已禁用/);
+    }
+    reply({ user: student });
+    reply(list);
+    await page.toggleUser();
+    assert.deepEqual(requests.at(-2).body, { status: 'active' });
+    assert.ok(!hidden('freezeUser') && hidden('disablePermanently'));
+  }
 
   for (const change of [{ status: 'disabled' }, { status: 'active' }, { role: 'teacher' }]) {
     reply({ user: { ...student, ...change } });
@@ -231,14 +280,19 @@ async function users() {
   await page.detail(3);
   assert.match(el('detailMsg').textContent, /不存在/);
   page.closeDetail();
-  console.log('PASS: 用户筛选、分页、创建、防重、详情、启停、角色、重置密码');
+  console.log('PASS: 用户筛选、分页、创建、防重、详情、冻结、解冻、永久禁用、启停、角色、重置密码');
 }
 
 async function audit() {
+  assert.match(html, /<option value="exports">批量导出<\/option>/);
   reply({ logs: [], total: 0 });
   await route('#audit-logs');
   checkRequest('GET', '/admin/audit-logs?page=1&page_size=20');
   assert.match(el('accountTable').innerHTML, /没有符合条件/);
+  el('auditModule').value = 'exports';
+  reply({ logs: [], total: 0 });
+  await page.search(event);
+  checkRequest('GET', '/admin/audit-logs?module=exports&page=1&page_size=20');
   const start = '2026-01-01T10:00:00';
   const seconds = Date.parse(start) / 1000;
   el('auditActor').value = '3';
@@ -282,6 +336,17 @@ async function audit() {
   await old;
   assert.equal(api.getToken(), 'other', '旧会话的 401 不能清除新会话');
   assert.equal(el('accountTable').innerHTML, '');
+  reply({user: {...student, avatar: 'owl', subject: '数学', bio: '仅当前用户'}});
+  await route('#profile');
+  assert.equal(el('profileAvatarPreview').textContent, '🦉');
+  const finishProfile = pending();
+  const saving = page.saveName(event);
+  api.setAuth('another-account', admin);
+  listeners.storage({key: 'token'});
+  finishProfile({user: {...student, avatar: 'star', bio: '迟到的内容'}});
+  await saving;
+  assert.equal(api.getToken(), 'another-account');
+  assert.equal(el('profileBio').value + el('profileSubject').value + el('profileAvatarPreview').textContent, '');
   reply({}, 401);
   await route('#profile');
   assert.equal(window.location.hash, '#login');

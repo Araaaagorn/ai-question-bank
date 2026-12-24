@@ -57,7 +57,7 @@ function makeEl(id) {
     myActivity: () => activityFails
       ? Promise.reject(Object.assign(new Error('历史库维护中'), { code: 'INTERNAL_ERROR' }))
       : Promise.resolve({
-          questions: [{ node_id: 1, conversation_id: 'c1', question_id: 3, message: '第一问',
+          questions: [{ node_id: 1, conversation_id: '11111111-1111-4111-8111-111111111111', question_id: 3, message: '第一问',
                         status: 'succeeded', has_reply: true, created_at: 1766000000 }],
           submissions: [{ id: 5, status: 'pending', content: '我的投稿', approved_question_id: 0,
                           target_question_id: 3, updated_at: 1766000000 }],
@@ -87,6 +87,9 @@ function makeEl(id) {
 
   const questions = elements.get('meQuestions').text();
   check('学习记录展示提问', questions.includes('第一问'), questions);
+  check('复习链接保留题目、会话和提问节点', elements.get('meQuestions').children[1].href ===
+        '#chat/3/11111111-1111-4111-8111-111111111111/1');
+  check('投稿链接定位具体投稿', elements.get('meSubmissions').children[0].href === '#submissions/5');
   check('学习记录展示今日调用数', questions.includes('今日 AI 调用 3 次'), questions);
   check('投稿区展示本人投稿', elements.get('meSubmissions').text().includes('我的投稿'));
 

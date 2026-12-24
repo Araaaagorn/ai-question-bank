@@ -79,6 +79,12 @@ const ExamsPage = (() => {
 const ExamViewPage = (() => {
   const $ = (id) => document.getElementById(id);
   let currentId = null;
+  let view = null;
+
+  function active(v) {
+    return v && v === view && v.token === API.getToken() &&
+      !$('page-exam').classList.contains('hidden');
+  }
 
   function canEdit() {
     const user = API.getUser();
@@ -109,37 +115,78 @@ const ExamViewPage = (() => {
   }
 
   async function load() {
+    const v = view = { id: currentId, token: API.getToken(), owner: false, ready: false };
+    setExportControls(false, false, false);
+    $('examExportBtn').textContent = '导出';
+    $('examPolicySaveBtn').disabled = true;
+    $('examExportMsg').classList.add('hidden');
     $('examError').classList.add('hidden');
     $('examLoading').classList.remove('hidden');
     /* 导出策略区先隐藏，等详情返回按归属判定（PUT 仅创建者/管理员，docs/export.md §4.2） */
     $('examPolicySection').classList.add('hidden');
     try {
-      const exam = await API.examDetail(currentId);
-      $('examEditBtn').classList.toggle('hidden', !canEditExam(exam));
+      const exam = await API.examDetail(v.id);
+      if (!active(v)) return;
+      v.owner = canEditExam(exam);
+      $('examEditBtn').classList.toggle('hidden', !v.owner);
       render(exam);
-      if (canEditExam(exam)) loadPolicy();
+      $('examLoading').classList.add('hidden');
+      await loadPolicy(v);
     } catch (e) {
+      if (!active(v)) return;
       $('examErrorText').textContent = '加载试卷失败：' + (e.message || '未知错误');
       $('examError').classList.remove('hidden');
     } finally {
-      $('examLoading').classList.add('hidden');
+      if (active(v)) $('examLoading').classList.add('hidden');
     }
   }
 
   /* ── 导出与导出策略（docs/export.md） ── */
 
-  async function loadPolicy() {
-    $('examPolicySection').classList.remove('hidden');
+  function setExportControls(allowed, answers, ai) {
+    $('examExportBtn').disabled = $('examExportFormat').disabled = !allowed;
+    $('examExportOptions').disabled = !allowed;
+    $('examExportOptions').checked = allowed;
+    for (const id of ['examExportAnswers', 'examExportAnalysis', 'examExportAI']) {
+      $(id).disabled = !allowed || !answers || (id === 'examExportAI' && !ai);
+      $(id).checked = !$(id).disabled && id !== 'examExportAI';
+    }
+  }
+
+  function exportHint(text, state = '') {
+    const msg = $('examExportMsg');
+    msg.textContent = text;
+    msg.className = 'form-hint ' + state;
+    msg.classList.toggle('hidden', !text);
+  }
+
+  /* 可浏览者均可读策略。只向归属方开放写入，并且等 GET 成功后再启用保存。 */
+  async function loadPolicy(v) {
+    exportHint('正在读取导出权限…');
     $('examPolicyMsg').classList.add('hidden');
     try {
-      const data = await API.exportPolicy(currentId);
-      const p = (data && data.export_policy) || {};
-      $('examPolicyAllowExport').checked = p.allow_export !== false;
-      $('examPolicyAllowAnswers').checked = p.allow_answers !== false;
+      const data = await API.exportPolicy(v.id);
+      if (!active(v)) return;
+      const p = data?.export_policy;
+      if (typeof p?.allow_export !== 'boolean' || typeof p?.allow_answers !== 'boolean')
+        throw new Error('导出策略不完整');
+      const ai = data.capabilities?.ai_answer !== false;
+      v.allowed = v.owner || p.allow_export;
+      v.answers = v.allowed && (v.owner || p.allow_answers);
+      v.ready = true;
+      setExportControls(v.allowed, v.answers, ai);
+      v.hint = !v.allowed ? '出卷人未开放本卷导出，可在线浏览。' :
+        !v.answers ? '本卷仅允许导出题目和选项，文件不含答案、解析和 AI 解答。' :
+        !ai ? '当前站点未启用 AI 解答导出。' : '';
+      exportHint(v.hint);
+      if (v.owner) {
+        $('examPolicySection').classList.remove('hidden');
+        $('examPolicyAllowExport').checked = p.allow_export;
+        $('examPolicyAllowAnswers').checked = p.allow_answers;
+        $('examPolicySaveBtn').disabled = false;
+      }
     } catch (e) {
-      /* 策略读取失败不阻塞浏览，保存时会再次遇到错误 */
-      $('examPolicyMsg').textContent = '策略读取失败：' + (e.message || '未知错误');
-      $('examPolicyMsg').classList.remove('hidden');
+      if (active(v)) exportHint('未能确认导出权限，请刷新页面后重试。' + (e.message || ''), 'is-error');
     }
   }
 
@@ -154,18 +201,19 @@ const ExamViewPage = (() => {
   }
 
   async function doExport() {
+    const v = view;
     const btn = $('examExportBtn');
-    const msg = $('examExportMsg');
-    msg.classList.add('hidden');
+    if (!active(v) || !v.ready || !v.allowed || btn.disabled) return;
     btn.disabled = true;
     btn.textContent = '导出中...';
     try {
-      const result = await API.exportExam(currentId, $('examExportFormat').value, {
+      const result = await API.exportExam(v.id, $('examExportFormat').value, {
         options: $('examExportOptions').checked,
-        answers: $('examExportAnswers').checked,
-        analysis: $('examExportAnalysis').checked,
-        ai: $('examExportAI').checked /* E1：AI 解答（默认关，docs/export.md §3.1） */
+        answers: v.answers && $('examExportAnswers').checked,
+        analysis: v.answers && $('examExportAnalysis').checked,
+        ai: v.answers && !$('examExportAI').disabled && $('examExportAI').checked
       });
+      if (!active(v)) return;
       /* 触发浏览器下载（fetch 携带 token，不能用 <a href> 直链） */
       const url = window.URL.createObjectURL(result.blob);
       const a = document.createElement('a');
@@ -175,37 +223,46 @@ const ExamViewPage = (() => {
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-      msg.textContent = '已导出：' + result.filename;
-      msg.className = 'form-hint is-ok';
-      msg.classList.remove('hidden');
+      exportHint('已导出：' + result.filename + (v.hint ? '。' + v.hint : ''), 'is-ok');
     } catch (e) {
-      msg.textContent = '导出失败：' + exportErrorMessage(e);
-      msg.className = 'form-hint is-error';
-      msg.classList.remove('hidden');
+      if (!active(v)) return;
+      if (e.code === 'EXPORT_FORBIDDEN' || e.code === 'EXPORT_NOT_FOUND') {
+        v.allowed = false;
+        setExportControls(false, false, false);
+      }
+      exportHint('导出失败：' + exportErrorMessage(e) + (v.allowed ? '' : '，请刷新页面查看最新权限。'), 'is-error');
     } finally {
-      btn.disabled = false;
-      btn.textContent = '导出';
+      if (active(v)) {
+        btn.disabled = !v.allowed;
+        btn.textContent = '导出';
+      }
     }
   }
 
   async function savePolicy() {
+    const v = view;
     const btn = $('examPolicySaveBtn');
+    if (!active(v) || !v.ready || !v.owner || btn.disabled) return;
     const msg = $('examPolicyMsg');
     msg.classList.add('hidden');
     btn.disabled = true;
     try {
-      await API.updateExportPolicy(currentId, {
+      await API.updateExportPolicy(v.id, {
         allow_export: $('examPolicyAllowExport').checked,
         allow_answers: $('examPolicyAllowAnswers').checked
       });
+      if (!active(v)) return;
       msg.textContent = '导出策略已保存';
       msg.className = 'form-hint is-ok';
     } catch (e) {
+      if (!active(v)) return;
       msg.textContent = '保存失败：' + exportErrorMessage(e);
       msg.className = 'form-hint is-error';
     } finally {
-      msg.classList.remove('hidden');
-      btn.disabled = false;
+      if (active(v)) {
+        msg.classList.remove('hidden');
+        btn.disabled = false;
+      }
     }
   }
 

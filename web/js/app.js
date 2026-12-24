@@ -3,12 +3,13 @@ const $ = (id) => document.getElementById(id);
 
 /* 简易 hash 路由 */
 function navigate(hash) {
-  window.location.hash = hash;
-  route();
+  if (window.location.hash === hash) route();
+  else window.location.hash = hash;
 }
 
 function route() {
   const hash = window.location.hash || '#login';
+  if (typeof UsagePage !== 'undefined') UsagePage.hide();
   if (typeof AiPlatformPage !== 'undefined') AiPlatformPage.hide();
 
   /* 注册页只在 #register 下显示，其余路由统一隐藏 */
@@ -52,6 +53,10 @@ function route() {
 
   // 更新导航栏用户信息
   const user = API.getUser();
+  document.querySelectorAll?.('#navbar a[href]')?.forEach(link => {
+    if (link.getAttribute('href') === hash) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
   $('userInfo').textContent = user ? (user.name || user.username) : '';
   /* 「AI 配置」入口只对教师显示：该接口对 student/admin 一律 403 */
   $('teacherApiNavBtn').classList.toggle('hidden', !(user && user.role === 'teacher'));
@@ -84,7 +89,9 @@ function route() {
     return;
   }
 
-  if (hash === '#me') {
+  if (hash === '#usage') {
+    UsagePage.show();
+  } else if (hash === '#me') {
     MePage.show();
   } else if (hash === '#profile' || hash === '#admin-users' || hash === '#audit-logs') {
     AccountsPage.show(hash);

@@ -157,7 +157,38 @@ async function partB() {
   await tick(); await tick();
   check('B1a 导出区对 student 可见', !el('examExportSection').isHidden());
   check('B1b 策略区对 student 隐藏', el('examPolicySection').isHidden());
-  check('B1c student 不触发策略读取', policyCall === null, 'policyCall=' + policyCall);
+  check('B1c student 读取导出策略', policyCall === 1, 'policyCall=' + policyCall);
+  const readPolicy = globalThis.API.exportPolicy;
+  const blockedPolicy = { export_policy: { allow_export: false, allow_answers: true } };
+  const answers = ['examExportAnswers', 'examExportAnalysis', 'examExportAI'];
+  globalThis.API.exportPolicy = async () => ({ export_policy: { allow_export: true, allow_answers: false } });
+  await VP.load();
+  check('B1d 禁止答案时三项取消勾选并锁定', answers.every(id => el(id).disabled && !el(id).checked));
+  check('B1e 学生仍可导出题目和选项且看到原因', !el('examExportBtn').disabled &&
+    !el('examExportOptions').disabled && /仅允许/.test(el('examExportMsg').textContent));
+  await VP.export();
+  check('B1f 下载参数主动排除答案、解析和 AI', exportCall && ['answers', 'analysis', 'ai'].every(k => exportCall.opts[k] === false));
+  exportCall = null;
+  globalThis.API.exportPolicy = async () => blockedPolicy;
+  await VP.load();
+  await VP.export();
+  await VP.savePolicy();
+  check('B1g 禁止导出时显示原因且不发请求', el('examExportBtn').disabled && el('examExportFormat').disabled &&
+    /未开放/.test(el('examExportMsg').textContent) && exportCall === null && putPolicy === null);
+  globalThis.API.exportPolicy = async () => { throw new Error('网络异常'); };
+  await VP.load();
+  check('B1h 读取失败时拒绝下载且提示重试', el('examExportBtn').disabled && /重试/.test(el('examExportMsg').textContent));
+  let settle;
+  globalThis.API.exportPolicy = () => new Promise(resolve => { settle = resolve; });
+  VP.show(2);
+  await tick();
+  check('B1i 读取期间禁用导出', el('examExportBtn').disabled);
+  globalThis.API.exportPolicy = readPolicy;
+  VP.show(1);
+  await tick();
+  settle(blockedPolicy);
+  await tick();
+  check('B1j 旧卷迟到响应无法覆盖当前策略', !el('examExportBtn').disabled && el('examExportAnswers').checked);
 
   /* B2: 归属 teacher 浏览——策略区可见并填充 */
   currentUser = { id: 2, role: 'teacher' };
@@ -183,11 +214,19 @@ async function partB() {
   el('examPolicyAllowExport').checked = false;
   await VP.savePolicy();
   check('B4 保存策略调用 PUT', putPolicy && putPolicy.id === 1 && putPolicy.payload.allow_export === false, JSON.stringify(putPolicy));
+  globalThis.API.exportPolicy = async () => blockedPolicy;
+  await VP.load();
+  check('B4b 关闭非归属方导出不影响卷主', !el('examPolicyAllowExport').checked && !el('examExportBtn').disabled);
+  currentUser = { id: 3, role: 'student' };
+  globalThis.API.exportPolicy = readPolicy;
+  await VP.load();
+  check('B4c 从卷主切回学生隐藏策略编辑器', el('examPolicySection').isHidden() && el('examPolicySaveBtn').disabled);
 
   /* B5: 导出失败（403）显示文案 */
   globalThis.API.exportExam = () => Promise.reject({ status: 403, code: 'EXPORT_FORBIDDEN', message: '该试卷不允许导出' });
   await VP.export();
   check('B5 403 显示友好文案', /不允许导出/.test(el('examExportMsg').textContent), el('examExportMsg').textContent);
+  check('B5b 权限收紧后锁定导出', el('examExportBtn').disabled);
 
   console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败');
   process.exit(fail ? 1 : 0);

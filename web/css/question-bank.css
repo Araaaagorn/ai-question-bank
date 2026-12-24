@@ -1,0 +1,46 @@
+/* 题库筛选与批量导入 */
+.qb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.qb-row .form-group { flex: 1 1 12rem; }
+.qb-between { justify-content: space-between; }
+.qb-search, #qImportDialog {
+  background: white; padding: 16px; border: 0; border-radius: 12px;
+  color: #1f2937; box-shadow: 0 1px 4px rgb(0 0 0 / 6%);
+}
+.qb-search { margin-bottom: 12px; }
+.qb-search .qb-row + .qb-row { margin-top: 10px; }
+.qb-search input { flex: 1 1 8rem; min-width: 0; }
+.qb-search select, .qb-search input, #qImportDialog select, #qImportDialog textarea {
+  background: white; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px;
+  color: #1f2937; font: inherit; font-size: 14px;
+}
+.qb-search :focus-visible, #qImportDialog :focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+#qTotal, .qb-pagination { font-size: 14px; color: #475569; }
+.qb-pagination { justify-content: center; padding: 8px 0 24px; }
+.qb-pagination button:disabled { opacity: .55; cursor: default; }
+#questionsList > .q-card { margin-top: 12px; overflow-wrap: anywhere; }
+#questionsList .q-card-title { display: block; text-decoration: none; color: #1f2937; }
+#questionsList .q-card-title:hover { color: #1d4ed8; }
+#questionsList .q-card-title span { color: #64748b; font-size: 13px; margin-right: 5px; }
+.qb-success { margin-top: 12px; padding: 12px; border-radius: 8px; background: #ecfdf5; color: #065f46; font-size: 14px; }
+#qImportDialog { width: min(920px, 96vw); margin: auto; font-size: 14px; line-height: 1.6; }
+#qImportDialog::backdrop { background: rgb(15 23 42 / 48%); }
+#qImportDialog > p, #qImportDialog details { color: #475569; margin: 10px 0; }
+#qImportDialog h3 { font-size: 18px; }
+#qImportDialog summary { cursor: pointer; color: #1d4ed8; }
+#qImportFile { flex: 1; min-width: 150px; }
+.qb-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.qb-columns > * { min-width: 0; min-height: 235px; height: 45vh; }
+#qImportText { width: 100%; resize: vertical; }
+#qImportResults { overflow-y: auto; overflow-wrap: anywhere; list-style: none; }
+#qImportResults:empty { display: grid; place-items: center; border-radius: 8px; background: #f1f5f9; }
+#qImportResults:empty::before { content: '逐题预览将显示在这里'; color: #64748b; }
+#qImportResults li { padding: 12px; background: #f0fdf4; border-radius: 8px; white-space: pre-wrap; }
+#qImportResults p { margin-top: 6px; color: #334155; font-size: 13px; }
+#qImportResults li + li { margin-top: 10px; }
+#qImportResults .qb-failed { background: #fff1f2; color: #b91c1c; }
+@media (max-width: 660px) {
+  .qb-columns { grid-template-columns: 1fr; }
+  .qb-columns > * { min-height: 150px; height: 28vh; }
+  #qImportResults:empty { display: none; }
+  #qKeyword { flex-basis: 100%; }
+}

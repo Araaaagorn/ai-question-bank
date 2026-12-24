@@ -5,6 +5,7 @@
  */
 const MePage = (() => {
   const $ = (id) => document.getElementById(id);
+  let reloadEpoch = 0;
 
   const STATUS_LABELS = {
     pending: '待审核', approved: '已通过', rejected: '未通过',
@@ -33,16 +34,21 @@ const MePage = (() => {
     $('navbar').classList.remove('hidden');
     $('page-questions').classList.add('hidden');
     $('page-chat').classList.add('hidden');
+    ['meQuota', 'meNotifications', 'meQuestions', 'meSubmissions'].forEach(id => $(id).replaceChildren());
+    $('meUnread').classList.add('hidden');
     $('page-me').classList.remove('hidden');
     reload();
   }
 
   async function reload() {
+    const epoch = ++reloadEpoch;
+    const token = API.getToken?.();
     $('meError').classList.add('hidden');
     $('meLoading').classList.remove('hidden');
     const results = await Promise.allSettled([
       API.myQuota(), API.notifications(), API.myActivity(),
     ]);
+    if (epoch !== reloadEpoch || token !== API.getToken?.()) return;
     $('meLoading').classList.add('hidden');
     const [quota, notices, activity] = results;
 
@@ -66,9 +72,12 @@ const MePage = (() => {
   }
 
   async function reloadQuota() {
+    const token = API.getToken?.();
     try {
-      renderQuota(await API.myQuota());
+      const data = await API.myQuota();
+      if (token === API.getToken?.()) renderQuota(data);
     } catch (e) {
+      if (token !== API.getToken?.()) return;
       $('meQuota').replaceChildren(empty('额度刷新失败：' + errorText(e)));
     }
   }
@@ -180,23 +189,21 @@ const MePage = (() => {
     });
   }
 
-  async function markRead(ids) {
+  async function updateNotifications(payload) {
+    const token = API.getToken?.();
     try {
-      await API.markNotifications({ ids });
-      renderNotifications(await API.notifications());
+      await API.markNotifications(payload);
+      if (token !== API.getToken?.()) return;
+      const data = await API.notifications();
+      if (token === API.getToken?.()) renderNotifications(data);
     } catch (e) {
+      if (token !== API.getToken?.()) return;
       $('meNotifications').appendChild(empty('标记已读失败：' + errorText(e)));
     }
   }
 
-  async function markAllRead() {
-    try {
-      await API.markNotifications({ all: true });
-      renderNotifications(await API.notifications());
-    } catch (e) {
-      $('meNotifications').appendChild(empty('标记全部已读失败：' + errorText(e)));
-    }
-  }
+  const markRead = ids => updateNotifications({ ids });
+  const markAllRead = () => updateNotifications({ all: true });
 
   function renderActivity(data) {
     const questions = Array.isArray(data && data.questions) ? data.questions : [];
@@ -216,13 +223,16 @@ const MePage = (() => {
       const row = document.createElement('a');
       row.className = 'me-activity-row';
       row.href = '#chat/' + item.question_id;
+      if (item.conversation_id && item.node_id) {
+        row.href += '/' + encodeURIComponent(item.conversation_id) + '/' + item.node_id;
+      }
       const text = document.createElement('span');
       text.textContent = item.message || '（无内容）';
       row.appendChild(text);
       const state = document.createElement('span');
       state.className = 'me-muted';
       state.textContent = (STATUS_LABELS[item.status] || item.status) +
-        (item.has_reply ? '' : '（待回复）') + ' · 题目 #' + item.question_id;
+        ' · 题目 #' + item.question_id + ' · ' + formatTime(item.created_at) + ' · 复习会话';
       row.appendChild(state);
       qBox.appendChild(row);
     });
@@ -231,7 +241,7 @@ const MePage = (() => {
     submissions.forEach((item) => {
       const row = document.createElement('a');
       row.className = 'me-activity-row';
-      row.href = '#submissions';
+      row.href = '#submissions/' + item.id;
       const text = document.createElement('span');
       text.textContent = item.content || ('投稿 #' + item.id);
       row.appendChild(text);

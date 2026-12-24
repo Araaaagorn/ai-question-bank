@@ -3,6 +3,7 @@ const QuestionSubmitPage = (() => {
   const $ = (id) => document.getElementById(id);
   let editor = null;
   let currentType;
+  let duplicatePanel;
 
   function active(state) {
     return state === editor && state.token === API.getToken() &&
@@ -19,6 +20,7 @@ const QuestionSubmitPage = (() => {
     } else if (API.getUser()?.role !== 'student') {
       return navigate('#questions');
     }
+    clearDuplicates();
     const state = editor = { targetId, submission, teacher, token: API.getToken() };
     $('navbar').classList.remove('hidden');
     for (const page of ['login', 'register', 'questions', 'chat', 'review']) {
@@ -135,10 +137,67 @@ const QuestionSubmitPage = (() => {
     $('questionSubmitError').scrollIntoView?.({ block: 'nearest' });
   }
 
-  async function submit() {
+  function clearDuplicates() {
+    if (!duplicatePanel || duplicatePanel.classList.contains('hidden')) return;
+    duplicatePanel.classList.add('hidden');
+    duplicatePanel.innerHTML = '';
+    if (editor) {
+      editor.confirmation = null;
+      $('questionSubmitBtn').disabled = false;
+    }
+  }
+
+  function editDuplicate() {
+    if (!editor || !active(editor)) return;
+    clearDuplicates();
+    $('qsContent').focus();
+  }
+
+  /* 两种查重策略均展示可见候选。一次性凭据只保留在本轮编辑器内存中，
+   * 不放入 DOM、URL 或本地存储。修改内容须重新查重。 */
+  function showDuplicates(state, payload, error) {
+    const safety = error.details?.safety;
+    const warn = error.code === 'DUPLICATE_WARNING';
+    if (!warn && error.code !== 'DUPLICATE_BLOCKED') return false;
+    if (warn && !safety?.confirmation) return false;
+    const candidates = (Array.isArray(safety?.candidates) ? safety.candidates : [])
+      .filter(q => Number.isSafeInteger(q.question_id) && q.question_id > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(q => {
+        const score = Number.isFinite(q.score) ? ' · 相似度 ' + Math.round(q.score * 100) + '%' : '';
+        const text = Array.from(String(q.content || ''));
+        const preview = escapeHtml(text.slice(0, 140).join('') + (text.length > 140 ? '…' : ''));
+        return `<p class="submission-hint"><a href="#chat/${q.question_id}" target="_blank" rel="noopener">题目 #${q.question_id}</a>${score}　${preview}</p>`;
+      }).join('');
+    if (!duplicatePanel) {
+      duplicatePanel = document.createElement('section');
+      duplicatePanel.id = 'qsDuplicatePanel';
+      duplicatePanel.className = 'question-detail submission-context';
+      duplicatePanel.setAttribute('role', 'alert');
+      $('questionSubmitForm').appendChild(duplicatePanel);
+    }
+    state.confirmation = warn ? { token: safety.confirmation, snapshot: JSON.stringify(payload) } : null;
+    duplicatePanel.innerHTML = `
+      <strong>${warn ? '发现相似题目，请核对后再提交' : '教师已禁止重复投稿，请修改后重试'}</strong>
+      ${candidates}
+      <p class="submission-hint">${warn ? '本次尚未提交。确认在 5 分钟内有效，修改后需重新查重。' : '本次没有保存稿件。可打开上方题目查看详情。'}</p>
+      <div class="q-card-actions">
+        <button type="button" class="btn btn-secondary" onclick="QuestionSubmitPage.editDuplicate()">返回修改</button>
+        ${warn ? '<button id="qsConfirmDuplicate" type="button" class="btn btn-primary" onclick="QuestionSubmitPage.confirmDuplicate()">确认继续投稿</button>' : ''}
+      </div>`;
+    duplicatePanel.classList.remove('hidden');
+    $('questionSubmitCancelBtn').disabled = false;
+    duplicatePanel.scrollIntoView?.({ block: 'nearest' });
+    return true;
+  }
+
+  async function submit(confirming = false) {
     const btn = $('questionSubmitBtn');
     const state = editor;
-    if (!state || !active(state) || btn.disabled) return;
+    if (!state || !active(state)) return;
+    const confirmation = confirming === true ? state.confirmation : null;
+    if (confirming === true ? !confirmation : btn.disabled) return;
+    clearDuplicates();
     const { submission, teacher, targetId, baseVersion } = state;
     btn.disabled = true;
     $('questionSubmitCancelBtn').disabled = true;
@@ -159,17 +218,18 @@ const QuestionSubmitPage = (() => {
         } else if (!submission && $('qsTeacher').value) {
           payload.target_teacher_id = Number($('qsTeacher').value);
         }
-        const send = () => submission
-          ? API.resubmit(submission.id, { ...payload, attempt: submission.attempt })
-          : API.createSubmission(payload);
-        try { result = await send(); }
-        catch (error) {
-          const safety = error.details?.safety;
-          if (error.code !== 'DUPLICATE_WARNING' || !safety?.confirmation || !active(state)) throw error;
-          const candidates = (safety.candidates || []).map(q => `#${q.question_id} ${q.content}`).join('\n');
-          if (!window.confirm('发现相似题目：\n' + candidates + '\n仍要提交本次内容吗？')) throw new Error('已取消提交，可修改内容后重试。');
-          payload.duplicate_confirmation = safety.confirmation;
-          result = await send();
+        if (submission) payload.attempt = submission.attempt;
+        if (confirmation) {
+          if (confirmation.snapshot !== JSON.stringify(payload)) {
+            throw new Error('内容已经修改，请重新提交并查重。');
+          }
+          payload.duplicate_confirmation = confirmation.token;
+        }
+        try {
+          result = submission ? await API.resubmit(submission.id, payload) : await API.createSubmission(payload);
+        } catch (error) {
+          if (active(state) && showDuplicates(state, payload, error)) return;
+          throw error;
         }
       }
       if (!active(state)) return;
@@ -197,6 +257,7 @@ const QuestionSubmitPage = (() => {
   }
 
   function cancel() {
+    clearDuplicates();
     if (editor?.submission) {
       $('page-question-submit').classList.add('hidden');
       $('page-review').classList.remove('hidden');
@@ -207,6 +268,7 @@ const QuestionSubmitPage = (() => {
   }
 
   function bindEvents() {
+    $('questionSubmitForm').addEventListener('input', clearDuplicates);
     document.querySelectorAll('input[name="qsType"]').forEach((el) => {
       el.addEventListener('change', (e) => setType(e.target.value));
     });
@@ -217,5 +279,6 @@ const QuestionSubmitPage = (() => {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindEvents);
   else bindEvents();
 
-  return { show, submit, addOption, create: () => navigate('#question-submit') };
+  return { show, submit, addOption, editDuplicate, confirmDuplicate: () => submit(true),
+           create: () => navigate('#question-submit') };
 })();

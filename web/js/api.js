@@ -1078,8 +1078,8 @@ const API = (() => {
       return request('GET', '/me/profile');
     },
 
-    updateProfile(name) {
-      return request('PUT', '/me/profile', { name });
+    updateProfile(name, { avatar, subject, bio } = {}) {
+      return request('PUT', '/me/profile', { name, avatar, subject, bio });
     },
 
     changePassword(payload) {
@@ -1112,6 +1112,22 @@ const API = (() => {
     },
 
     /** 获取题目列表 GET /questions */
+    importQuestions(payload) {
+      return request('POST', '/questions/import', payload);
+    },
+    searchQuestions(params) {
+      return request('GET', '/questions?' + new URLSearchParams(params));
+    },
+    aiAnswer(id) {
+      return request('GET', '/questions/' + id + '/ai-answer');
+    },
+    publishAiAnswer(id, body) {
+      return request('PUT', '/questions/' + id + '/ai-answer', body);
+    },
+    revokeAiAnswer(id, version, revision) {
+      const query = new URLSearchParams({question_version: version, revision});
+      return request('DELETE', '/questions/' + id + '/ai-answer?' + query);
+    },
     questions(opts) {
       const status = opts && opts.status;
       if (status === undefined) {

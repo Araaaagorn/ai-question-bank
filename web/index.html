@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI+题库智能教学平台</title>
   <link rel="stylesheet" href="/css/style.css" />
+  <link rel="stylesheet" href="/css/question-bank.css" />
+  <link rel="stylesheet" href="/css/usage.css" />
 </head>
 <body>
   <!-- 顶部导航栏 -->
   <header id="navbar" class="navbar hidden">
     <div class="navbar-inner">
-      <span class="navbar-brand">AI+题库</span>
+      <a class="navbar-brand" href="#questions" title="返回题库">AI+题库</a>
       <span class="navbar-user" id="userInfo"></span>
       <button class="btn btn-sm" id="examsNavBtn" onclick="app.openExams()">试卷</button>
       <button class="btn btn-sm" id="exportsNavBtn" onclick="app.openExports()">批量导出</button>
@@ -22,6 +24,7 @@
       <a class="btn btn-sm hidden" id="aiAdminNavBtn" href="#ai-admin">AI 运维与复核</a>
       <a class="btn btn-sm hidden" id="adminUsersNavBtn" href="#admin-users">用户管理</a>
       <a class="btn btn-sm hidden" id="auditLogsNavBtn" href="#audit-logs">审计日志</a>
+      <a class="btn btn-sm" id="usageNavBtn" href="#usage">额度与用量</a>
       <a class="btn btn-sm" id="profileNavBtn" href="#profile">账号设置</a>
       <a class="btn btn-sm" id="meNavBtn" href="#me">个人中心</a>
       <button class="btn btn-sm" id="logoutBtn" onclick="app.logout()">退出</button>
@@ -32,7 +35,7 @@
   <div id="page-login" class="page page-center">
     <div class="login-card">
       <h1>AI+题库智能教学平台</h1>
-      <p class="login-subtitle">第一阶段 Demo</p>
+      <p class="login-subtitle">题库 · 组卷 · AI 分支讨论</p>
       <form id="loginForm" onsubmit="return app.login(event)">
         <div class="form-group">
           <label for="username">账号</label>
@@ -45,7 +48,7 @@
         <div class="form-group">
           <button type="submit" class="btn btn-primary btn-block" id="loginBtn">登 录</button>
         </div>
-        <p class="login-hint">测试账号：admin(管理员) / teacher(老师) / student(学生)<br/>默认密码均为：xxx123</p>
+        <p class="login-hint">教师与管理员账号请联系站点管理员开通</p>
       </form>
       <p id="loginError" class="login-error hidden"></p>
       <p class="auth-switch">还没有账号？<a href="#register">立即注册</a></p>
@@ -99,13 +102,34 @@
       </div>
       <section class="hidden" id="profilePanel">
         <form class="account-card" id="profileForm" onsubmit="AccountsPage.saveName(event)">
-          <h3>账号资料</h3>
+          <h3><span id="profileAvatarPreview" aria-hidden="true" style="font-size:2rem;vertical-align:middle"></span> 账号资料</h3>
           <p id="profileSummary"></p>
-          <div class="form-group">
-            <label for="profileName">显示名（1–50 个字符）</label>
-            <input id="profileName" type="text" autocomplete="nickname" required />
+          <div class="account-row">
+            <div class="form-group">
+              <label for="profileName">显示名（1–50 个字符）</label>
+              <input id="profileName" type="text" autocomplete="nickname" required />
+            </div>
+            <div class="form-group">
+              <label for="profileAvatar">内置头像</label>
+              <select id="profileAvatar" onchange="AccountsPage.previewAvatar()">
+                <option value="books">📚 书本</option>
+                <option value="seedling">🌱 幼苗</option>
+                <option value="rocket">🚀 火箭</option>
+                <option value="star">🌟 星星</option>
+                <option value="owl">🦉 猫头鹰</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="profileSubject">关注学科（可选，限 50 字）</label>
+              <input id="profileSubject" type="text" autocomplete="off" placeholder="例如数学、物理" />
+            </div>
           </div>
-          <button type="submit" class="btn btn-primary">保存显示名</button>
+          <p class="submission-hint">头像、关注学科和简介仅在自己的账号资料中显示。</p>
+          <div class="form-group">
+            <label for="profileBio">个人简介（可选，限 160 字）</label>
+            <input id="profileBio" type="text" autocomplete="off" placeholder="写下本学期的学习或教学目标" />
+          </div>
+          <button type="submit" class="btn btn-primary">保存资料</button>
           <p id="nameMsg" role="status"></p>
         </form>
         <form class="account-card" id="passwordForm" onsubmit="AccountsPage.changePassword(event)">
@@ -195,6 +219,7 @@
               <option value="">全部</option>
               <option value="auth">认证</option><option value="users">用户</option>
               <option value="questions">题目</option><option value="exams">试卷</option>
+              <option value="exports">批量导出</option>
               <option value="ai">AI 调用</option><option value="teacher_api">教师 API</option>
               <option value="ai_access">AI 授权</option>
             </select>
@@ -235,7 +260,7 @@
       <p id="detailMsg" role="status"></p>
       <p id="selfHint" class="hidden">请在个人中心修改自己的资料和密码。</p>
       <div id="userOps" class="hidden">
-        <p>更改角色、禁用账号或重置密码会立即结束该用户的所有会话。</p>
+        <p>更改角色、冻结、禁用账号或重置密码会立即结束该用户的所有会话。冻结到期后需重新登录。</p>
         <div class="account-row">
           <div class="form-group">
             <label for="detailRole">角色</label>
@@ -244,6 +269,8 @@
             </select>
           </div>
           <button type="button" class="btn btn-primary" onclick="AccountsPage.changeRole()">修改角色</button>
+          <button type="button" class="btn btn-secondary hidden" id="freezeUser" onclick="AccountsPage.freezeUser()">冻结 24 小时</button>
+          <button type="button" class="btn btn-danger hidden" id="disablePermanently" onclick="AccountsPage.disablePermanently()">改为永久禁用</button>
           <button type="button" class="btn" id="toggleUser" onclick="AccountsPage.toggleUser()"></button>
         </div>
         <form class="account-row" id="resetForm" onsubmit="AccountsPage.resetPassword(event)">
@@ -306,6 +333,16 @@
         <div class="form-group">
           <label for="qfKnowledge">知识点（用逗号分隔）</label>
           <input type="text" id="qfKnowledge" placeholder="例如：一元一次方程, 等式性质" />
+        </div>
+        <div class="qb-row">
+          <div class="form-group">
+            <label for="qfDifficulty">难度</label>
+            <select id="qfDifficulty"><option value="">未设置</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select>
+          </div>
+          <div class="form-group">
+            <label for="qfTags">标签（用逗号分隔）</label>
+            <input id="qfTags" placeholder="例如：期中, 易错" />
+          </div>
         </div>
         <div class="form-actions">
           <button type="button" class="btn btn-primary" id="questionSaveBtn">保 存</button>
@@ -719,7 +756,9 @@
       </section>
     </div>
 
-  <div id="page-ai-platform" class="page hidden">
+  </div>
+
+  <div id="page-ai-platform" class="page container hidden">
     <p id="aiPlatformMessage" role="status"></p>
     <section id="aiTeacherSettings" class="card">
       <h2>AI 参数与查重</h2>
@@ -756,6 +795,8 @@
   <script src="/js/auth.js"></script>
   <script src="/js/utils.js"></script>
   <script src="/js/pi-chat-client.js"></script>
+  <script src="/js/question-docx.js"></script>
+  <script src="/js/question-import.js"></script>
   <script src="/js/questions.js"></script>
   <script src="/js/question-form.js"></script>
   <script src="/js/question-submit.js"></script>
@@ -765,9 +806,12 @@
   <script src="/js/exam-form.js"></script>
   <script src="/js/teacher-api.js"></script>
   <script src="/js/accounts.js"></script>
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/js/math-text.js"></script>
   <script src="/js/chat.js"></script>
   <script src="/js/me.js"></script>
   <script src="/js/ai-platform.js"></script>
+  <script src="/js/usage.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>
