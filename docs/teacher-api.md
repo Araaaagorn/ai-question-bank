@@ -27,9 +27,11 @@
 
 ## 配额与错误
 
+登录后进入「额度与用量」可查报表。教师设置每人默认值、学生例外和题目上限，管理员可按教师设置共享总上限。可选当日转赠、Token 预留和金额参考价的配置与接口见[额度、用量与当日转赠](usage.md)。预检的 `quota.remaining` 还受当前题目、总上限、预算是否足够影响。个人中心按教师列出的 `remaining` 仅为个人未用次数，`used` 包含当日转赠，`call_count` 仅计普通调用。
+
 学生每名、每位教师、每天默认20次，按Asia/Shanghai自然日重置，由C的AI_STUDENT_DAILY_LIMIT配置（1–10000）。教师调用自己的配置不扣学生额度。每次通过本地校验并向Pi提交的新任务预扣1次；追问是新任务，查询/取消不计新次数。
 
-SQLite短写事务原子检查/扣减，不能靠前端计数。Pi明确拒绝（有效4xx、AI_BUSY等明确未接收错误）时释放；已接受的失败/取消不退次数。网络中断/超时/响应损坏时无法证明是否已接受，保守保留扣次，不自动重复POST。此版不提供幂等POST或供应商退款保证；次数不是token计费，一次任务仍受模型轮次/输出/超时预算控制。占用记录和额度跨C/Pi重启保留，任务内容仍是Pi内存TTL。
+SQLite短写事务原子检查/扣减，不能靠前端计数。Pi明确拒绝（有效4xx、AI_BUSY等明确未接收错误）时释放；已接受的失败/取消不退次数。网络中断/超时/响应损坏时无法证明是否已接受，保守保留扣次，不自动重复POST。HTTP 模式下，模型任务 POST 没有幂等保证，进程内任务受 Pi TTL 限制。Streams 模式下，提交可携带 Idempotency-Key，队列和回执持久化。两种模式都保留扣次记录，不承诺供应商退款。
 
 | HTTP | code | 含义 |
 |---|---|---|
@@ -37,7 +39,7 @@ SQLite短写事务原子检查/扣减，不能靠前端计数。Pi明确拒绝�
 |403|TEACHER_REQUIRED / AI_TEACHER_ONLY|非教师管理配置 / 教师试图使用他人API|
 |404|QUESTION_NOT_FOUND / AI_API_NOT_CONFIGURED|题目/配置不存在|
 |403|AI_API_DISABLED|教师停用配置|
-|429|AI_QUOTA_EXCEEDED|学生本周期用完，响应含quota和Retry-After|
+|429|AI_QUOTA_EXCEEDED|超出适用次数或参考预算，HTTP 模式下响应含 quota 和 Retry-After|
 |409|AI_CREDENTIAL_CHANGED|对话绑定的教师/配置版本改变，需新建对话|
 |503|AI_CREDENTIALS_UNAVAILABLE / AI_API_UNAVAILABLE|主密钥、身份绑定、加密数据或存储不可用，拒绝调用|
 
@@ -55,7 +57,7 @@ Pi应只监听127.0.0.1并使用独立AI_SERVICE_TOKEN；跨主机必须用TLS�
 
 只读取已有qdata.teacher_id；归属必须指向现存且唯一ID的teacher账号，绑定账号键，重复ID/角色改变拒绝。演示seed归属admin，不会自动迁移或转给教师，需要题库负责人创建/归属教师的题目后联调。用户ID删除重用及完整认证体系由认证模块负责，当前不改其注册角色策略。
 
-学生可读题目范围沿用题库现有规则，本模块不额外建立师生、班级、课程关系，不声称限制所有题目读取。未实现多个API、学生捐赠、供应商余额、计费、教师总额度、逐学生自定义额度和持久化对话。后续可将当前teacher_id唯一配置扩展成多记录，本阶段不开放。
+学生可读题目范围沿用题库现有规则，本模块不额外建立师生、班级、课程关系，不声称限制所有题目读取。每位教师仅管理一个启用槽位，供应商余额、实际账单和支付均不由本平台处理。
 
 设计依据：[OpenSSL AEAD接口](https://docs.openssl.org/3.0/man3/EVP_EncryptInit/)、[SQLite事务](https://www.sqlite.org/lang_transaction.html)。
 

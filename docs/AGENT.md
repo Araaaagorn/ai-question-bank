@@ -1,8 +1,8 @@
 # AGENT.md — AI Agent 项目手册
 
-
-> **当前默认 AI 路由模式为 `teacher`（教师自管 API）**：教师登录后管理自己的 `/api/v1/teacher/ai-api`；学生调用按题目归属教师的配置校验并扣减日额度（默认每学生/每教师/上海自然日 20 次），不叠加旧 `platform` CLI 授权、也不回退平台 Key。接口与配额规则见 [teacher-api.md](teacher-api.md)、[pi-chat-api.md](pi-chat-api.md)（1.3）与 [ai-access.md](ai-access.md)。
-
+> 先查 [用况实现状态与缺口分析](用况实现状态与缺口分析.md) 确定需求编号与实现边界。部署、升级或配置模型见[部署指南](deployment.md)，角色操作见[使用指南](user-guide.md)。
+>
+> 默认 `AI_ROUTING_MODE=teacher`。学生使用题目归属教师的已启用配置，默认每名学生每位教师每上海自然日 20 次。`platform` 走独立的 [CLI 授权](ai-access.md)。配置及配额分别见[教师 API](teacher-api.md)与[额度、用量和转赠](usage.md)。
 
 > 维护者：戴儒骋、卢恒毅
 > 用途：AI Agent 在本项目中生成/修改代码时的唯一权威参考。  
@@ -18,7 +18,7 @@
 - 学生提交题目、查看 AI 解答、在分支对话树中追问
 - 管理员负责用户管理、全局 API、审计与运维
 
-功能规格详见 [`AI题库项目整体预期功能说明书.md`](AI题库项目整体预期功能说明书.md)。
+功能设计参见[详细功能说明书](详细功能说明书.md)。接口变更同步更新对应模块文档与测试，逐项状态只维护一份。
 
 ---
 
@@ -26,12 +26,12 @@
 
 | 模块 | 技术 | 说明 |
 |------|------|------|
-| 后端 | **C11** · libmicrohttpd · SQLite3 · libcurl · cJSON | HTTP 服务 + 存储 + AI 代理（API Key 不出后端） |
+| 后端 | **C11** · libmicrohttpd · SQLite3 · libcurl · cJSON · OpenSSL · Argon2 | HTTP 服务、存储与 AI 代理 |
 | 存储层 | db.c（SQL 关系表）+ **kv_store**（目录式 KV） | 当前 users/qdata/edata 走 KV；namespace 实际映射同名表（users/qdata/edata），旧文档的 kv_ 前缀不适用于现实现。AI 授权/审计/教师 API/额度为专用关系表 |
 | AI执行 | Node.js >=22.19 · TypeScript · Pi 0.84.1 | 内部教学技能/受限数学工具/异步队列，teacher模式Key由C加密托管并按任务交给Pi；platform模式Key仅Pi环境持有 |
 | 前端 | 纯 HTML / CSS / JS | 静态页面，由 C 服务端直接托管，无构建工具链 |
 | 构建 | GNU Make + gcc | `-std=c11 -Wall -Wextra`，零警告编译 |
-| 部署 | systemd（Linux 服务器） | 见 `environment-setup.md` |
+| 部署 | systemd、nginx，Streams 模式另需 Redis 和派发器 | [部署指南](deployment.md) |
 | 版本控制 | Git + GitHub | `main` 受保护，PR + CI + Code Review |
 
 ---
@@ -56,7 +56,7 @@ ai-question-bank/
 │   │   ├── ai_access.h         # platform 模式全局 AI 授权接口
 │   │   ├── ai_client.h         # AI 代理接口（libcurl）
 │   │   ├── auth.h              # 认证鉴权接口
-│   │   ├── config.h            # 环境变量配置（含共享 sqlite3 连接）
+│   │   ├── config.h            # 启动配置，业务请求从连接池借用独占连接
 │   │   ├── db.h                # SQLite 数据库接口
 │   │   ├── debug.h             # 调试日志宏（编译时 -DDEBUG 开关，零开销）
 │   │   ├── exams.h             # 试卷存储层接口（F03，namespace "edata"）
@@ -74,7 +74,13 @@ ai-question-bank/
 │   │   ├── routes.c            # /api/v1/* JSON API + 静态文件服务
 │   │   ├── ai_access.c         # platform 模式全局 AI 授权（建表/查询）
 │   │   ├── ai_client.c         # AI API 代理调用（libcurl）
-│   │   ├── auth.c              # 认证鉴权实现
+│   │   ├── auth.c / session_store.c         # 认证与跨实例会话
+│   │   ├── accounts.c / password.c / audit.c # 账号、密码与审计
+│   │   ├── questions.c / question_import.c   # 题目与导入
+│   │   ├── submissions.c / submission_schema.c # 投稿、审核及旧库迁移
+│   │   ├── conversations.c / quota.c        # 消息树、通知、额度与转赠
+│   │   ├── chat_executor.c / ai_queue.c      # HTTP 任务、Streams 任务
+│   │   ├── ai_platform.c / ai_ops.c          # 路由、审核和运维
 │   │   ├── kv_store.c          # 目录式键值存储实现（namespace → 同名表）
 │   │   ├── exams.c             # 试卷存储层实现（CRUD/编排/列表过滤/题目删除联动）
 │   │   ├── export.c            # 试卷导出实现（PDF/MD/LaTeX/DOCX）
@@ -101,17 +107,23 @@ ai-question-bank/
 │       ├── app.js              # 页面骨架与路由切换
 │       ├── api.js              # API 客户端（在线模式 + file:// 离线演示降级）
 │       ├── auth.js             # 登录/注册页
-│       ├── questions.js        # 题目列表页
+│       ├── accounts.js / me.js  # 资料、用户、审计、学习记录与通知
+│       ├── questions.js        # 题目检索与分页
+│       ├── question-import.js / question-docx.js  # 批量导入及本地解析
+│       ├── question-submit.js / review.js         # 投稿与审核
 │       ├── question-form.js    # 题目新增/编辑表单页
 │       ├── chat.js             # 对话页（题目详情 + AI 对话）
 │       ├── pi-chat-client.js   # Pi 对话提交/轮询/取消封装
 │       ├── exams.js            # 试卷列表/浏览页
 │       ├── exam-form.js        # 试卷编辑页
+│       ├── exports.js          # 导出作业
 │       ├── teacher-api.js      # 教师 AI API 配置页
+│       ├── ai-platform.js / usage.js  # 参数、查重、复核、额度与用量
 │       └── utils.js            # 通用工具（escapeHtml 等）
 │
 ├── docs/                       # 项目文档
 │   ├── AGENT.md                # 本文件
+│   ├── deployment.md / user-guide.md  # 部署、升级与使用入口
 │   ├── 详细功能说明书.md        # 开发级功能规格
 │   ├── 用况实现状态与缺口分析.md  # 用况/功能实现状态（唯一维护来源）
 │   ├── 功能盘点与实现状态.md     # 现状基线/架构/差异/历史审查
@@ -126,6 +138,10 @@ ai-question-bank/
 │   └── 2026秋季软件工程课程实践说明20260910.pdf
 │
 ├── scripts/                    # 运维脚本
+│   ├── run_local.py                    # 回环地址下独立启动 C 和 Pi
+│   ├── extract_questions.py            # 本地提取 Word、PDF、图片正文
+│   ├── duplicate_search.py             # 可选本地查重
+│   ├── ai_backup.py / ai_restore.py / ai_monitor.py  # 运维
 │   ├── check_env.sh / check_env.ps1    # 环境检查
 │   ├── install_env.sh                  # 依赖安装
 │   ├── github_setup.sh / github_setup.ps1  # GitHub 仓库配置
@@ -141,30 +157,28 @@ ai-question-bank/
 
 ### 4.1 有 Linux 环境（课程服务器 / WSL2）
 
-```bash
-# 环境检查与依赖安装
-bash scripts/check_env.sh
-sudo bash scripts/install_env.sh   # gcc make libmicrohttpd-dev libcurl4-openssl-dev libsqlite3-dev
+先按[部署指南](deployment.md)安装 C 依赖（含 OpenSSL、Argon2）、Python 3.9+ 和 Node.js（推荐 24）。完整回归另需本地 Redis、nginx 等测试依赖。
 
-# 构建
-make build          # 编译 server/ 和 ai-service/；需先make -C ai-service install
-make test           # 测试（run_tests.sh 自动发现 auth/health/questions/kv 测试组）
-make lint           # 静态检查
+```bash
+bash scripts/check_env.sh
+make -C ai-service install
+make lint build
+make test           # Pi、C 后端和 Web 三个模块
 
 # 单独运行某一测试组
 bash server/tests/run_tests.sh kv         # 仅 kv_store 单元测试
 bash server/tests/run_tests.sh questions  # 仅题目接口回归
 
-# 运行（开发模式）
-make -C server run  # 启动 http://localhost:8000
-curl http://localhost:8000/api/v1/health   # → {"status":"ok"}
+# 在开发机启动隔离环境，默认使用模拟解答
+python3 scripts/run_local.py
 ```
+
+服务端清理目标会移除 `server/data/*.db`。保留真实数据的工作区不要运行 `make clean`。
 
 ### 4.2 Windows 本地开发
 
-- **C 后端无法在 Windows 直接编译**（gcc 过旧），以 GitHub Actions CI 编译结果为准
-- 前端可直接用浏览器打开 `web/index.html` 预览
-- 可选方案：WSL2 + Ubuntu 获得本地编译能力
+- 建议用 WSL2 + Ubuntu 完成编译和全链路回归。
+- 直接打开 `web/index.html` 只适合预览静态演示，在线功能须通过 C 服务访问。
 
 ### 4.3 配置
 
@@ -176,15 +190,18 @@ curl http://localhost:8000/api/v1/health   # → {"status":"ok"}
 | `DATABASE_PATH` | SQLite 数据库路径 | `data/ai_question_bank.db` |
 | `WEB_ROOT` | 静态文件根目录 | `../web`（相对 server/ 工作目录） |
 | `AI_SERVICE_URL` | C访问内部Pi的地址 | `http://127.0.0.1:8001` |
-| `AI_SERVICE_TOKEN` | C/Pi共享服务凭证 | 空（启动Pi联调前配置） |
+| `AI_SERVICE_TOKEN` | C 与 Pi 的内部凭证 | 联调前配置 |
+| `AI_ROUTING_MODE` | 凭证来源 | `teacher` |
+| `AI_TRANSPORT` | 任务传输 | `http`，可选 `streams` |
+| `AI_PLATFORM_CONFIG_FILE` | 版本化 AI 平台配置 | 省略时采用内置默认值 |
+| `AI_DONATIONS_ENABLED` | 是否允许新转赠 | 默认关闭 |
+| `AI_BUDGET_MICRO_CNY_PER_TOKEN` | 内部参考单价 | 省略时无法配置金额预算 |
 | `AI_CONNECT_TIMEOUT_MS` | 内部HTTP连接超时，整数1–60000毫秒 | `500` |
 | `AI_REQUEST_TIMEOUT_MS` | 内部HTTP总超时（含连接），整数1–60000毫秒 | `2000` |
 
 C内部HTTP超时仅接受1–60000毫秒整数，非法值回退默认并脱敏记录；修改需重启C，总请求预算包含连接，不能代替Pi模型任务AI_TIMEOUT_MS。诊断日志分类和单线程等待边界见architecture.md的“C → Pi 内部请求超时与诊断”。
 
-模型变量AI_API_BASE_URL/AI_MODEL/AI_API_KEY仅由ai-service读取，完整配置见其.env.example。默认teacher路由模式下教师自管API（教师Key加密入库、学生按题目归属调用）；仅显式platform兼容模式使用scripts/ai_access.py做全局授权（不可根据用户role=admin开放HTTP授权写入）。接口和边界见pi-chat-api.md（1.3）、teacher-api.md、ai-access.md。
-
-生产部署：复制 `server/.env.example` → `server/.env`，systemd 通过 `EnvironmentFile` 加载。
+平台模型凭证只交给受信任的执行服务。教师模式由教师在个人配置页提交密钥，服务端加密保管。禁止提交真实环境文件或在日志、测试夹具、演示视频中记录密钥。生产环境与多实例切换按[部署指南](deployment.md)操作，Streams 的组件及恢复边界见 [AI 平台交付说明](ai-platform-delivery.md)。
 
 ---
 
@@ -249,16 +266,16 @@ AI 层（ai_client.c）  →  大模型代理调用
 
 - 路由层不直接拼接 SQL，通过 db.h/c 或 kv_store.h 接口
 - 业务规则放独立模块，不散落在路由处理函数中
-- **存储选型**：强关系数据（用户等）走 db.c 关系表；目录式/弱 schema 数据（题目等）走 kv_store，接口见 `docs/kvstore.md`
-- **共享数据库连接**：`AppConfig.db` 在 main.c 打开一次，kv_store 与路由层复用同一 `sqlite3*`，禁止各自另开连接
+- **存储选型**。`users/qdata/edata` 使用 [kv_store](kvstore.md)，会话、投稿、消息节点、审计和配额使用关系表。
+- **数据库连接**。请求从 `db_pool` 独占借用连接，通过参数传递给各层。事务内所有操作使用同一连接。
 - **namespace 命名**：仅允许 `a-zA-Z0-9_` 且首字符非数字，否则 kv_* 返回 -1
 
 ### 6.2 安全红线
 
-1. **API Key 永远不出后端**：所有 AI 调用由 server 代理，前端永远拿不到 Key
-2. **`.env` 不入库**：已加入 `.gitignore`，敏感信息只能进 `.env.example`（占位符）
+1. 教师输入的 Key 仅提交给服务端保存，查询只返回掩码。浏览器不得持有内部服务令牌、平台密钥或主密钥。
+2. `.env` 不入库，`.env.example` 仅使用占位符。
 3. **路径穿越防护**：静态文件服务拒绝含 `..` 的路径
-4. **多租户隔离**：所有业务查询必须带当前用户/所属教师上下文
+4. **多租户隔离**。生效题可共享阅读，写入需复核教师归属或管理员权限。5 道带内部种子标记的演示题兼容教师写入。学生通过投稿提出修改，教师负责业务审核，管理员负责内容安全复核。
 5. **无硬编码密钥/密码**：敏感信息一律走环境变量
 6. **SQL 注入防护**：使用参数化查询，禁止拼接 SQL 字符串
 
@@ -267,7 +284,7 @@ AI 层（ai_client.c）  →  大模型代理调用
 聊天提交、轮询和取消使用有界异步 multi 执行器，运行边界见 [T3-A 说明](t3a-async-chat.md)。
 
 - 默认使用 MHD 固定线程池；配置见 [T1-F/G 运行说明](t1-fg-http.md)。
-- AppConfig 和 kv 文件根目录在启动后只读；Session 通过加锁及值拷贝读取。
+- AppConfig 启动后只读。会话由 SQLite 共享，按请求校验令牌并复制所需身份数据。
 - 每个请求借用独占 SQLite 连接，业务函数经参数接收 db，事务始终绑定同一连接。
 - C→Pi 的 libcurl handle 独占借用并复用连接。所有请求线程结束后才释放传输池及数据库池。
 - 修改共享状态时同步运行并发正确性和 HTTP 调度测试。
@@ -281,16 +298,21 @@ AI 层（ai_client.c）  →  大模型代理调用
 ```
 /api/v1/health              → 健康检查（GET，无需认证）【已实现】
 /api/v1/auth/*              → 认证相关（register/login/logout/me）【已实现】
-/api/v1/questions[/{id}]    → 题目列表/详情/新增/修改/删除（读全角色，写 teacher/admin）【已实现】
-/api/v1/questions/import    → 题目批量导入（markdown/纯文本，仅 teacher/admin）【已实现】
-/api/v1/exams/*             → 试卷组织与浏览、状态切换、导出与导出策略（F03/F09）【已实现】
-/api/v1/teacher/ai-api      → 教师 API 配置（GET/PUT/PATCH，仅 teacher）【已实现】
-/api/v1/teacher/ai-usage    → 教师本人 AI 用量统计（GET，仅 teacher）【已实现】
-/api/v1/admin/usage-stats   → 全局 AI 用量统计（GET，仅 admin）【已实现】
-/api/v1/ai/access           → AI 权限/配额预检查【已实现】
-/api/v1/chat[/{job_id}]     → AI 解答异步任务（提交/查询/取消）【已实现】
-/api/v1/conversations/*     → 分支对话树【规划中，当前仅线性同题追问】
-/api/v1/admin/*            → 管理功能【规划中】
+/api/v1/me/*               → 本人资料、密码、额度及学习记录
+/api/v1/notifications/*    → 本人通知和已读
+/api/v1/questions[/{id}]   → 题目列表、详情、维护和旧投稿兼容
+/api/v1/questions/import   → JSON 文本预览和入库，文件先在本地解析
+/api/v1/submissions/*      → 投稿、重提、撤回与教师审核
+/api/v1/exams/*            → 试卷管理、编排、导出与策略
+/api/v1/exports/*          → 批量导出、重试、下载
+/api/v1/teacher/*          → 教师凭证、参数、投稿与查重策略、用量
+/api/v1/ai/access          → AI 资格及额度预检
+/api/v1/ai/quotas          → 管理员总上限及教师、学生、题目规则
+/api/v1/donations          → 当日次数转赠及流水
+/api/v1/chat[/{job_id}]    → 异步任务、线性追问，HTTP 模式支持分叉
+/api/v1/conversations/*    → 读取本人持久化对话树
+/api/v1/conversation-nodes/{id} → 推荐或取消推荐
+/api/v1/admin/*            → 用户、审计、统计、配置、内容复核及监控
 ```
 
 ### 7.2 请求/响应格式
@@ -298,11 +320,15 @@ AI 层（ai_client.c）  →  大模型代理调用
 - Content-Type: `application/json`
 - 鉴权方式：Bearer Token（Authorization header）
 - 所有 POST/PUT 请求体为 JSON
-- 响应统一 JSON，错误格式 `{"error": "..."}`
+- 常规响应为 JSON，错误包含 `error`，部分接口另有 `code` 和结构化详情。导出文件按对应类型返回。
 
 ### 7.3 API 文档
 
-当前接口契约以模块文档为准：`docs/auth.md`（认证）、`docs/questions.md`（题目）、`docs/submissions.md`（投稿与审核）、`docs/exams.md`（试卷）、`docs/export.md`（导出）、`docs/teacher-api.md`（教师 API）、`docs/pi-chat-api.md`（前端 AI 对话）、`docs/ai-access.md`（AI 授权）、`docs/kvstore.md`（存储层）。后端开发必须严格按对应模块文档的接口签名实现，新接口先落模块文档再写代码。
+契约分模块维护。新增接口同步文档、错误分支和测试。
+
+- [认证](auth.md)、[账号](accounts.md)、[审计](audit.md)、[存储](kvstore.md)
+- [题目](questions.md)、[投稿与审核](submissions.md)、[试卷](exams.md)、[导出](export.md)
+- [教师 API](teacher-api.md)、[AI 对话](pi-chat-api.md)、[平台授权](ai-access.md)、[参数和治理](ai-platform-api.md)、[额度和转赠](usage.md)
 
 ---
 
@@ -347,7 +373,11 @@ AI 层（ai_client.c）  →  大模型代理调用
   - `chat/`：AI 对话链路回归（需临时 Pi Mock）
   - `ai_access/`：全局 AI 授权单元/集成测试
   - `teacher_api/`：教师 API 配置与额度测试
-- 单独运行：`bash server/tests/run_tests.sh kv`（或 questions / auth / health / exams / export / chat / ai_access / teacher_api）
+  - `accounts/`、`audit/` 涵盖账号生命周期、审计与筛选
+  - `conversations/` 涵盖消息树、历史、通知与个人中心
+  - `ai_platform/` 涵盖审核、路由及队列恢复
+  - `concurrency/`、`http_concurrency/`、`chat_async/` 涵盖事务竞争和异步请求
+- 单组执行 `bash server/tests/run_tests.sh questions`，Web 行为测试见 `web/tests`，用 `make -C web test` 运行。
 - CI 必须全绿，否则分支保护不允许合并
 
 ### 9.2 测试风格
@@ -377,7 +407,7 @@ echo "PASS: health"
 | 服务器端口无法访问 | 防火墙/安全组 | 检查放行规则 |
 | CI 检查名与分支保护不一致 | 配置不同步 | `gh pr checks <PR号>` 查看后更新 `scripts/branch_protection.json` |
 | Windows 无法编译 | gcc 版本过旧 | 以 CI 编译结果为准；或装 WSL2 |
-| `make test` 失败但服务正常 | 端口冲突/服务未完全启动 | 冒烟脚本中增加 `sleep 1` |
+| 测试服务未就绪 | 端口占用、依赖缺失或启动失败 | 检查测试进程日志与健康检查，使用有截止时间的轮询 |
 | kv_* 返回 -1（无效参数） | namespace 命名不合法 | namespace 仅允许 `a-zA-Z0-9_`，首字符非数字 |
 | kv_* 返回的内存泄漏 | 忘记释放 | `char*` 直接 `free()`；`char**` 数组用 `kv_free_str_array()` |
 | 题目数据不在 questions 表 | 题目已改存 kv_store | 查 `qdata` namespace（`kv_get` / `kv_list_keys`），见 `docs/kvstore.md` |
@@ -428,7 +458,7 @@ main（受保护） ← PR（Squash merge） ← feat/fix/docs/... 分支
 - docs/pi-chat-api.md、pi-chat-openapi.json、examples/pi-chat-client.mjs、ai-access.md：前端1.2契约与边界。
 - 根make lint/build/test同时覆盖C与Pi；单跑C可make -C server lint build test。
 
-新增teacher_api.c/h：独立API配置/加密/配额数据层，复用main共享连接；teacher_api_routes.c/h仅HTTP校验/序列化；routes.c仅改AI路由与提交桥接，不改题库handler。教师管理资格只看已登录teacher（用户已明确无需额外审核）。Key不加入prompt、历史或公开任务。teacher_api测试使用独立临时题库，不依赖真实.env。
+教师配置、加密及额度分别由 `teacher_api.c` 与 `quota.c` 处理。HTTP 层只做路由、输入校验和序列化。Key 不进入提示词、历史或公开任务，测试在独立临时库运行。
 
 ## M/O/T3-B 新增实现
 

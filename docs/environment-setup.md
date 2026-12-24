@@ -1,5 +1,7 @@
 # 环境部署指南（课程服务器，C 技术栈）
 
+> 当前版本首次安装、教师自管 API、完整回归与常驻服务请先阅读[部署与维护](deployment.md)。下文保留早期开发环境配置与运维细节。
+
 以 **Ubuntu/Debian** 为例；CentOS（dnf/yum）等价命令见 `scripts/install_env.sh`。
 
 ## 1. 系统级依赖
