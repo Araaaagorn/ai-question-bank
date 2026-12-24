@@ -280,6 +280,33 @@ class ReviewTests:
         assert self.active("人工审核回滚") == [self.detail(path)["approved_question_id"]]
         print("PASS 题目写入中断时手动与自动路径均无残留，恢复后可重试")
 
+    def check_question_owners(self):
+        a, b = self.a, self.b
+        qid = a.api("POST", "/questions", self.teacher, question("教师归属校验"), 201)["question"]["id"]
+        target = f"/questions/{qid}"
+        page = "/questions?sort=-id&page_size=1"
+        mine = a.api("GET", page, self.teacher)["questions"][0]
+        other = b.api("GET", page, self.second)["questions"][0]
+        assert mine["id"] == other["id"] == qid and mine["can_edit"] and not other["can_edit"]
+        assert "teacher_id" not in mine
+        b.api("PUT", target, self.second, {"answer": "4", "teacher_id": self.second_id}, 403)
+        b.api("DELETE", target, self.second, expect=403)
+        assert a.api("GET", target, self.student)["question"]["answer"] == "2"
+        b.api("PUT", target, self.admin, {"answer": "3", "version": 1})
+        statuses = race(2, lambda i: (a, b)[i].request(
+            "PUT", target, self.teacher, {"version": 2, "answer": str(i + 5)})[0])
+        assert sorted(statuses) == [200, 409], statuses
+        a.api("DELETE", target, self.admin)
+        # 管理员后建题目不得通过伪造 seed_key 获得共享权限。
+        qid = a.api("POST", "/questions", self.admin,
+                    question("管理员单独维护", seed_key="demo-derivative"), 201)["question"]["id"]
+        target = f"/questions/{qid}"
+        b.api("PUT", target, self.teacher, {"answer": "8"}, 403)
+        b.api("DELETE", target, self.teacher, expect=403)
+        a.api("POST", SUB, self.student, question("修改建议", target_question_id=qid), 403)
+        a.api("DELETE", target, self.admin)
+        print("PASS 跨教师只读、管理员代管、相同版本并发写互斥、非演示题拒绝公共修改")
+
     def check_versions(self):
         a, b = self.a, self.b
         qid = a.api("POST", "/questions", self.teacher, question("原题"), 201)["question"]["id"]
@@ -370,6 +397,7 @@ def main():
                 tests.check_policy()
                 tests.check_moderation()
                 tests.check_atomicity()
+                tests.check_question_owners()
                 tests.check_versions()
                 tests.check_races()
                 deleted = tests.submit("已删除的种子题", target_question_id=1)

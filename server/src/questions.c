@@ -7,7 +7,8 @@
 #include "kv_store.h"
 
 static const char *const names[] = {
-    "content", "type", "answer", "analysis", "options", "knowledge_points"
+    "content", "type", "answer", "analysis", "options", "knowledge_points",
+    "difficulty", "tags"
 };
 
 static const char *str(const cJSON *q, const char *name) {
@@ -18,10 +19,11 @@ static const char *str(const cJSON *q, const char *name) {
 static cJSON *merge(const cJSON *input, const cJSON *base, int *changed) {
     cJSON *q = cJSON_CreateObject();
     if (!q) return NULL;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 8; ++i) {
         const cJSON *v = cJSON_GetObjectItemCaseSensitive(input, names[i]);
         if (v) *changed = 1;
         else v = cJSON_GetObjectItemCaseSensitive(base, names[i]);
+        if (!v && i >= 6) continue; /* 不给旧题和普通投稿追加可选字段 */
         cJSON *item = v ? cJSON_Duplicate(v, 1) :
             (i >= 4 ? cJSON_CreateArray() : cJSON_CreateString(""));
         if (!item || !cJSON_AddItemToObject(q, names[i], item)) {
@@ -63,6 +65,14 @@ static const char *validate(const cJSON *q) {
     if (!cJSON_IsArray(points)) return "knowledge_points 必须为数组";
     cJSON_ArrayForEach(point, points)
         if (!cJSON_IsString(point)) return "knowledge_points 必须为字符串数组";
+    const cJSON *level = cJSON_GetObjectItemCaseSensitive(q, "difficulty");
+    if (level && !cJSON_IsNull(level) && (!cJSON_IsNumber(level) ||
+        level->valueint < 1 || level->valueint > 5 || level->valuedouble != level->valueint))
+        return "难度必须为 1 至 5 的整数";
+    const cJSON *tags = cJSON_GetObjectItemCaseSensitive(q, "tags");
+    if (tags && !cJSON_IsArray(tags)) return "标签必须为数组";
+    cJSON_ArrayForEach(point, tags)
+        if (!cJSON_IsString(point) || !*point->valuestring) return "标签须为非空字符串";
     return NULL;
 }
 
@@ -88,15 +98,17 @@ int question_prepare(const cJSON *input, const cJSON *base, cJSON **out, const c
 #define VALUE(name) "max(CASE value_name WHEN '" name "' THEN value END)"
 #define READ_QUESTION "SELECT key_name," VALUE("content") "," VALUE("type") "," \
     VALUE("answer") "," VALUE("analysis") "," VALUE("options") "," VALUE("knowledge_points") \
-    ",coalesce(" VALUE("version") ",'1')," VALUE("teacher_id") " FROM qdata "
+    ",coalesce(" VALUE("version") ",'1')," VALUE("teacher_id") "," \
+    VALUE("difficulty") "," VALUE("tags") "," VALUE("seed_key") " FROM qdata "
 #define ACTIVE " GROUP BY key_name HAVING coalesce(" VALUE("status") ",'active')='active'"
 
 static cJSON *decode(sqlite3_stmt *st) {
     cJSON *q = cJSON_CreateObject();
     if (!q || !cJSON_AddNumberToObject(q, "id", sqlite3_column_int(st, 0)) ||
         !cJSON_AddStringToObject(q, "status", "active")) goto fail;
-    for (int i = 0; i < 6; ++i) {
-        const char *text = (const char *)sqlite3_column_text(st, i + 1);
+    for (int i = 0; i < 8; ++i) {
+        const char *text = (const char *)sqlite3_column_text(st, i < 6 ? i + 1 : i + 3);
+        if (i >= 6 && !text) continue;
         cJSON *item = i >= 4 ? cJSON_Parse(text ? text : "[]") :
                                 cJSON_CreateString(text ? text : "");
         if (!item || !cJSON_AddItemToObject(q, names[i], item)) {
@@ -110,7 +122,16 @@ fail:
     return NULL;
 }
 
-int question_read(sqlite3 *db, int id, cJSON **out, int *version, int *owner) {
+/* 服务端首次初始化才写入 seed_key，公开写接口不接受该字段。
+ * 不把管理员创建的普通题或仅仅编号相同的旧题误判为共享种子。 */
+static int shared_seed(sqlite3_stmt *st) {
+    int id = sqlite3_column_int(st, 0);
+    const char *key = (const char *)sqlite3_column_text(st, 11);
+    return id >= 1 && id <= 5 && sqlite3_column_int(st, 8) == 1 &&
+           key && !strncmp(key, "demo-", 5);
+}
+
+int question_read_access(sqlite3 *db, int id, cJSON **out, int *version, int *owner, int *shared) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, READ_QUESTION "WHERE key_name=CAST(? AS TEXT)" ACTIVE,
                            -1, &st, NULL) != SQLITE_OK) return 500;
@@ -120,6 +141,7 @@ int question_read(sqlite3 *db, int id, cJSON **out, int *version, int *owner) {
     if (rc == SQLITE_ROW) {
         if (version) *version = sqlite3_column_int(st, 7);
         if (owner) *owner = sqlite3_column_int(st, 8);
+        if (shared) *shared = shared_seed(st);
         *out = decode(st);
         if (*out) status = 200;
     }
@@ -127,13 +149,64 @@ int question_read(sqlite3 *db, int id, cJSON **out, int *version, int *owner) {
     return status;
 }
 
-int question_list(sqlite3 *db, cJSON *array) {
+int question_read(sqlite3 *db, int id, cJSON **out, int *version, int *owner) {
+    return question_read_access(db, id, out, version, owner, NULL);
+}
+
+/* 多值取交集。使用精确项比较，不对未转义的 JSON 或用户输入执行 LIKE。 */
+static int contains_all(const cJSON *array, const char *list) {
+    while (list && *list) {
+        const char *comma = strchr(list, ',');
+        size_t len = comma ? (size_t)(comma - list) : strlen(list);
+        const cJSON *item;
+        int found = 0;
+        cJSON_ArrayForEach(item, array) {
+            const char *s = cJSON_GetStringValue(item);
+            if (s && strlen(s) == len && !memcmp(s, list, len)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+        list = comma ? comma + 1 : NULL;
+    }
+    return 1;
+}
+
+int question_in_page(QuestionFilter *f, const cJSON *q) {
+    if (!f) return 1;
+    const char *type = str(q, "type"), *content = str(q, "content"), *analysis = str(q, "analysis");
+    if (f->type && (!type || strcmp(type, f->type))) return 0;
+    if (f->keyword && !(content && strstr(content, f->keyword)) &&
+        !(analysis && strstr(analysis, f->keyword))) return 0;
+    if (f->difficulty && cJSON_GetNumberValue(
+        cJSON_GetObjectItemCaseSensitive(q, "difficulty")) != f->difficulty) return 0;
+    if (!contains_all(cJSON_GetObjectItemCaseSensitive(q, "knowledge_points"), f->knowledge) ||
+        !contains_all(cJSON_GetObjectItemCaseSensitive(q, "tags"), f->tags)) return 0;
+    sqlite3_int64 start = (sqlite3_int64)(f->page - 1) * f->size;
+    sqlite3_int64 index = f->total++;
+    return index >= start && index < start + f->size;
+}
+
+int question_list_filtered(sqlite3 *db, cJSON *array, QuestionFilter *filter) {
     sqlite3_stmt *st = NULL;
-    if (!array || sqlite3_prepare_v2(db, READ_QUESTION ACTIVE " ORDER BY CAST(key_name AS INTEGER)",
-                                     -1, &st, NULL) != SQLITE_OK) return 500;
+    const char *sql = filter && filter->descending ?
+        READ_QUESTION ACTIVE " ORDER BY CAST(key_name AS INTEGER) DESC" :
+        READ_QUESTION ACTIVE " ORDER BY CAST(key_name AS INTEGER)";
+    if (!array || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return 500;
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         cJSON *q = decode(st);
+        if (q && !question_in_page(filter, q)) {
+            cJSON_Delete(q);
+            continue;
+        }
+        if (q && filter && filter->teacher_id &&
+            !cJSON_AddBoolToObject(q, "can_edit",
+                filter->teacher_id == sqlite3_column_int(st, 8) || shared_seed(st))) {
+            cJSON_Delete(q);
+            break;
+        }
         if (!q || !cJSON_AddItemToArray(array, q)) {
             cJSON_Delete(q);
             break;
@@ -141,6 +214,10 @@ int question_list(sqlite3 *db, cJSON *array) {
     }
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 200 : 500;
+}
+
+int question_list(sqlite3 *db, cJSON *array) {
+    return question_list_filtered(db, array, NULL);
 }
 
 /* 投稿和 qdata 共用序列化。前四项为文本，后两项为 JSON 数组。 */
@@ -184,6 +261,20 @@ int question_write(sqlite3 *db, int id, const cJSON *fields, int version,
         else ok = sqlite3_bind_int(st, 3, numbers[i - 6]) == SQLITE_OK;
         ok = ok && sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1;
     }
+    /* 改题建议沿用六字段协议。未提供的教师标签与难度保留原值。 */
+    for (int i = 6; ok && i < 8; ++i) {
+        if (!cJSON_GetObjectItemCaseSensitive(fields, names[i])) continue;
+        sqlite3_reset(st);
+        ok = sqlite3_bind_text(st, 2, names[i], -1, SQLITE_STATIC) == SQLITE_OK &&
+             bind_field(st, 3, fields, i) && sqlite3_step(st) == SQLITE_DONE &&
+             sqlite3_changes(db) == 1;
+    }
     sqlite3_finalize(st);
+    /* 编辑原题和通过修订投稿走同一写事务，同步移除旧版本的公开解答。 */
+    if (ok && version > 1) {
+        char key[32];
+        snprintf(key, sizeof key, "%d", id);
+        ok = kv_delete(db, "qdata", key, "ai_answer") == 0;
+    }
     return ok ? 200 : 500;
 }

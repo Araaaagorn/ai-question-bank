@@ -11,6 +11,7 @@
 #include <openssl/evp.h>
 #include "ai_queue.h"
 #include "teacher_api.h"
+#include "quota.h"
 #include "questions.h"
 #include "ai_access.h"
 #include "audit.h"
@@ -235,7 +236,8 @@ static int submit(sqlite3 *db,const AppConfig *cfg,const SessionInfo *user,const
     bind_text(s,1,job); sqlite3_bind_int(s,2,user->user_id); sqlite3_bind_int(s,3,owner); sqlite3_bind_int(s,4,qid);
     bind_text(s,5,conversation); bind_text(s,6,mode); bind_text(s,7,payload); free(payload);
     sqlite3_bind_int64(s,8,execution.charge_id); bind_text(s,9,idem); bind_text(s,10,digest);
-    if (finish(s)) goto failed;
+    if (finish(s) || (execution.charge_id && quota_receipt(db,execution.charge_id,user->user_id,job,NULL)))
+        goto failed;
     if (prepare(db,&s,"UPDATE ai_conversations SET active_job=?,touched=strftime('%s','now') WHERE id=? AND active_job IS NULL")) goto failed;
     bind_text(s,1,job); bind_text(s,2,conversation); if (finish(s) || sqlite3_changes(db)!=1) goto failed;
     if (prepare(db,&s,"INSERT INTO ai_job_outbox(job) VALUES(?)")) goto failed;
@@ -377,7 +379,7 @@ static int completion(sqlite3 *db,const char *id,const char *lease,const cJSON *
     bind_text(s,1,messages); bind_text(s,2,id); free(messages); if (finish(s) || sqlite3_changes(db)!=1) { free(json); return 503; }
     if (prepare(db,&s,"UPDATE ai_jobs SET result=?,input_tokens=?,output_tokens=? WHERE id=?")) { free(json); return 503; }
     bind_text(s,1,json); sqlite3_bind_int(s,2,in); sqlite3_bind_int(s,3,out); bind_text(s,4,id); free(json);
-    if (finish(s) || terminal(db,id,"succeeded",NULL,0)) return 503;
+    if (finish(s) || quota_receipt(db,0,owner,id,usage) || terminal(db,id,"succeeded",NULL,0)) return 503;
     (void)owner; return 200;
 }
 enum MHD_Result ai_queue_internal(struct MHD_Connection *conn,const char *url,const char *method,const char *body,size_t length,const AppConfig *cfg,sqlite3 *db) {

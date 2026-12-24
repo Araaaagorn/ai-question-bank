@@ -366,6 +366,27 @@ static void test_ai_answers(sqlite3 *db) {
         export_buffer_free(&buffer);
     }
 
+    /* v1.2 授权副本必须同时匹配题版本、教师和修订计数。 */
+    ASSERT(kv_set(db, "qdata", "502", "version", "3") == 0 &&
+           kv_set(db, "qdata", "502", "teacher_id", "8") == 0 &&
+           kv_set(db, "qdata", "502", "ai_answer_revision", "4") == 0 &&
+           kv_set(db, "qdata", "502", "ai_answer",
+                  "{\"answer\":\"公开稿\",\"publisher\":\"teacher:8\",\"version\":4,\"question_version\":3}") == 0,
+           "写入教师授权副本");
+    int revision = 0;
+    char *answer = NULL;
+    ASSERT(export_ai_answer(db, 502, &answer, &revision) == 0 &&
+           revision == 4 && !strcmp(answer, "公开稿"), "读取有效授权稿");
+    free(answer);
+    const char *fields[] = { "version", "teacher_id", "ai_answer_revision" };
+    const char *valid[] = { "3", "8", "4" };
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
+        ASSERT(kv_set(db, "qdata", "502", fields[i], "99") == 0, "更新授权依据");
+        ASSERT(export_ai_answer(db, 502, &answer, NULL) == 1 && !answer,
+               "%s 不匹配时必须忽略旧解答", fields[i]);
+        ASSERT(kv_set(db, "qdata", "502", fields[i], valid[i]) == 0, "还原授权依据");
+    }
+
     /* 3. ai=0：不输出任何 AI 解答行（授权副本存在也不输出）。 */
     ExportOptions ai_off = { 1, 1, 1, 0 };
     buffer.data = NULL;

@@ -9,6 +9,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include "teacher_api.h"
+#include "quota.h"
 #include "conversations.h"
 #include "account_identity.h"
 
@@ -28,7 +29,7 @@ static int prepare(sqlite3 *db, const char *sql, sqlite3_stmt **s) {
 static int run(sqlite3 *db, const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1; }
 
 int teacher_api_init(sqlite3 *db) {
-    return run(db,
+    if (run(db,
         "CREATE TABLE IF NOT EXISTS teacher_ai_credentials(teacher_id INTEGER PRIMARY KEY,"
         "owner_key TEXT NOT NULL,model TEXT NOT NULL,secret BLOB NOT NULL,masked_key TEXT NOT NULL,"
         "enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),version INTEGER NOT NULL CHECK(version>0),updated_at INTEGER NOT NULL);"
@@ -37,7 +38,8 @@ int teacher_api_init(sqlite3 *db) {
         "CREATE TABLE IF NOT EXISTS teacher_ai_charges(id INTEGER PRIMARY KEY AUTOINCREMENT,student_id INTEGER NOT NULL,"
         "teacher_id INTEGER NOT NULL,day INTEGER NOT NULL,released INTEGER NOT NULL DEFAULT 0 CHECK(released IN(0,1)),created_at INTEGER NOT NULL);"
         "CREATE TABLE IF NOT EXISTS teacher_ai_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,teacher_id INTEGER NOT NULL,"
-        "version INTEGER NOT NULL,action TEXT NOT NULL,created_at INTEGER NOT NULL);");
+        "version INTEGER NOT NULL,action TEXT NOT NULL,created_at INTEGER NOT NULL);")) return -1;
+    return quota_init(db);
 }
 
 /* 事务互斥（T1-E）：BEGIN IMMEDIATE…COMMIT 是连接级状态，多线程共享同一
@@ -209,18 +211,7 @@ const char *teacher_api_toggle(const AppConfig *cfg, sqlite3 *db, int teacher, i
     OPENSSL_cleanse(plain,sizeof(plain)); return error;
 }
 
-static int usage(sqlite3 *db,int user,int teacher,sqlite3_int64 day,int *used) {
-    sqlite3_stmt *s=NULL; *used=0;
-    if (prepare(db,"SELECT used FROM teacher_ai_usage WHERE student_id=? AND teacher_id=? AND day=?",&s)) return -1;
-    sqlite3_bind_int(s,1,user); sqlite3_bind_int(s,2,teacher); sqlite3_bind_int64(s,3,day);
-    int rc=sqlite3_step(s),ok=rc==SQLITE_DONE;
-    if (rc==SQLITE_ROW && sqlite3_column_type(s,0)==SQLITE_INTEGER) {
-        sqlite3_int64 value=sqlite3_column_int64(s,0);
-        if (value>=0 && value<=INT_MAX) { *used=(int)value; ok=1; }
-    }
-    sqlite3_finalize(s); return ok ? 0 : -1;
-}
-static cJSON *access_json(const AppConfig *cfg,int teacher,int student,int used,sqlite3_int64 day,const char *error) {
+static cJSON *access_json(const QuotaState *q,int teacher,sqlite3_int64 day,const char *error) {
     cJSON *root=cJSON_CreateObject(),*access=root ? cJSON_AddObjectToObject(root,"ai_access") : NULL;
     int ok=access && cJSON_AddBoolToObject(access,"allowed",!error) &&
         cJSON_AddStringToObject(access,"status",error ? "not_granted" : "active") && cJSON_AddNullToObject(access,"expires_at") &&
@@ -229,9 +220,9 @@ static cJSON *access_json(const AppConfig *cfg,int teacher,int student,int used,
     cJSON *quota=ok ? cJSON_AddObjectToObject(root,"quota") : NULL;
     char timestamp[32]; time_t reset=(time_t)((day+1)*86400-28800); struct tm utc;
     if (!gmtime_r(&reset,&utc) || !strftime(timestamp,sizeof(timestamp),"%Y-%m-%dT%H:%M:%SZ",&utc)) ok=0;
-    ok=ok && quota && cJSON_AddBoolToObject(quota,"applies",student) &&
-        cJSON_AddNumberToObject(quota,"limit",cfg->ai_student_daily_limit) && cJSON_AddNumberToObject(quota,"used",used) &&
-        cJSON_AddNumberToObject(quota,"remaining",student ? (used<cfg->ai_student_daily_limit ? cfg->ai_student_daily_limit-used : 0) : cfg->ai_student_daily_limit) &&
+    ok=ok && quota && cJSON_AddBoolToObject(quota,"applies",q->applies) &&
+        cJSON_AddNumberToObject(quota,"limit",q->limit) && cJSON_AddNumberToObject(quota,"used",q->used+q->donated) &&
+        cJSON_AddNumberToObject(quota,"remaining",q->remaining) &&
         cJSON_AddStringToObject(quota,"reset_at",timestamp) && cJSON_AddStringToObject(quota,"timezone","Asia/Shanghai") &&
         cJSON_AddStringToObject(quota,"scope","student_teacher_day");
     if (!ok) { cJSON_Delete(root); return NULL; }
@@ -243,7 +234,7 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
     if (sqlite3_get_autocommit(db)) return UNAVAILABLE;
     if (cfg->ai_student_daily_limit<1 || cfg->ai_student_daily_limit>10000) return UNAVAILABLE;
     sqlite3_stmt *s=NULL; const char *error=UNAVAILABLE;
-    char actor[1024],owner[1024]; Slot slot; int teacher=0,used=0;
+    char actor[1024],owner[1024]; Slot slot; int teacher=0; QuotaState q;
     time_t now=time(NULL); if (now<0) return UNAVAILABLE;
     sqlite3_int64 day=((sqlite3_int64)now+28800)/86400;
     if (identity(db,user,role,actor)) goto done;
@@ -260,10 +251,10 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
     if (strcmp(role,"student") && (strcmp(role,"teacher") || teacher!=user)) { error="AI_TEACHER_ONLY"; goto done; }
     if (identity(db,teacher,"teacher",owner) || load(db,teacher,&slot)) goto done;
     if (slot.exists && strcmp(slot.owner,owner)) goto done;
-    if (usage(db,user,teacher,day,&used)) goto done;
+    if (quota_check(db,teacher,user,question,day,cfg->ai_student_daily_limit,&q)) goto done;
     error=!slot.exists ? "AI_API_NOT_CONFIGURED" : !slot.enabled ? "AI_API_DISABLED" : NULL;
-    if (!error && charge>=0 && !strcmp(role,"student") && used>=cfg->ai_student_daily_limit) error="AI_QUOTA_EXCEEDED";
-    if (error) { *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,error); goto done; }
+    if (!error && charge>=0 && q.blocked) error="AI_QUOTA_EXCEEDED";
+    if (error) { *access=access_json(&q,teacher,day,error); goto done; }
     if (crypt(cfg,teacher,&slot,execution->api_key,0)) { error=CRYPTO_UNAVAILABLE; goto done; }
     execution->teacher_id=teacher; execution->version=slot.version;
     memcpy(execution->model,slot.model,strlen(slot.model)+1);
@@ -271,18 +262,27 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
         if (prepare(db,"INSERT INTO teacher_ai_usage(student_id,teacher_id,day,used) VALUES(?,?,?,1) "
             "ON CONFLICT(student_id,teacher_id,day) DO UPDATE SET used=used+1 WHERE used<?",&s)) { error=UNAVAILABLE; goto done; }
         sqlite3_bind_int(s,1,user); sqlite3_bind_int(s,2,teacher); sqlite3_bind_int64(s,3,day);
-        sqlite3_bind_int(s,4,cfg->ai_student_daily_limit);
+        sqlite3_bind_int(s,4,q.limit-q.donated);
         if (sqlite3_step(s)!=SQLITE_DONE || sqlite3_changes(db)!=1) { error=UNAVAILABLE; goto done; }
         sqlite3_finalize(s); s=NULL;
+    }
+    if (charge>0) {
         if (prepare(db,"INSERT INTO teacher_ai_charges(student_id,teacher_id,day,created_at) VALUES(?,?,?,?)",&s)) { error=UNAVAILABLE; goto done; }
         sqlite3_bind_int(s,1,user); sqlite3_bind_int(s,2,teacher); sqlite3_bind_int64(s,3,day); sqlite3_bind_int64(s,4,(sqlite3_int64)now);
         if (sqlite3_step(s)!=SQLITE_DONE) { error=UNAVAILABLE; goto done; }
-        execution->charge_id=sqlite3_last_insert_rowid(db); used++;
+        execution->charge_id=sqlite3_last_insert_rowid(db);
         sqlite3_finalize(s); s=NULL;
+        if (quota_reserve(db,execution->charge_id,question,q.donation) ||
+            quota_check(db,teacher,user,question,day,cfg->ai_student_daily_limit,&q)) {
+            error=UNAVAILABLE; goto done;
+        }
+    }
+    if (charge>0 && !strcmp(role,"student")) {
+        int used=q.used+q.donated;
         /* C5 额度预警：与扣减同事务，80% 与用尽各投递一次，按天去重。
          * 预警只是提示，不影响本次请求（本次额度已经成功扣减）。 */
         {
-            int percent = used * 100 / cfg->ai_student_daily_limit;
+            int percent = used * 100 / q.limit;
             if (percent >= 80) {
                 char key[96], content[256];
                 snprintf(key, sizeof(key), "quota:%d:%d:%lld:%s", user, teacher,
@@ -290,8 +290,8 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
                 snprintf(content, sizeof(content),
                          percent >= 100 ? "今日 AI 额度已用完（%d/%d），次日 00:00 重置。"
                                         : "今日 AI 额度已使用 %d/%d，剩余 %d 次。",
-                         used, cfg->ai_student_daily_limit,
-                         used < cfg->ai_student_daily_limit ? cfg->ai_student_daily_limit - used : 0);
+                         used, q.limit,
+                         used < q.limit ? q.limit - used : 0);
                 if (notifications_create(db, user, "quota_warning", key,
                                          percent >= 100 ? "AI 额度已用尽" : "AI 额度提醒",
                                          content, "/#me") != 0)
@@ -299,7 +299,7 @@ const char *teacher_api_resolve_in_transaction(const AppConfig *cfg, sqlite3 *db
             }
         }
     }
-    *access=access_json(cfg,teacher,!strcmp(role,"student"),used,day,NULL);
+    *access=access_json(&q,teacher,day,NULL);
     if (!*access) { error=UNAVAILABLE; goto done; }
 done:
     sqlite3_finalize(s);
@@ -315,7 +315,7 @@ int teacher_api_refund_in_transaction(sqlite3 *db,sqlite3_int64 id) {
     if (sqlite3_get_autocommit(db)) return -1;
     sqlite3_stmt *s=NULL; int ok=0;
     if (prepare(db,"UPDATE teacher_ai_usage SET used=used-1 WHERE used>0 AND (student_id,teacher_id,day) IN "
-        "(SELECT student_id,teacher_id,day FROM teacher_ai_charges WHERE id=? AND released=0)",&s)) goto done;
+        "(SELECT student_id,teacher_id,day FROM teacher_ai_charges WHERE id=? AND released=0 AND student_id<>teacher_id)",&s)) goto done;
     sqlite3_bind_int64(s,1,id); if (sqlite3_step(s)!=SQLITE_DONE) goto done;
     sqlite3_finalize(s); s=NULL;
     if (prepare(db,"UPDATE teacher_ai_charges SET released=1 WHERE id=? AND released=0",&s)) goto done;

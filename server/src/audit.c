@@ -56,7 +56,7 @@ int audit_init(sqlite3 *db) {
 
 static int valid_module(const char *module) {
     static const char *const modules[] = {
-        "auth", "users", "questions", "exams", "ai", "teacher_api", "ai_access"
+        "auth", "users", "questions", "exams", "exports", "ai", "teacher_api", "ai_access"
     };
     for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {
         if (!strcmp(module, modules[i])) return 1;

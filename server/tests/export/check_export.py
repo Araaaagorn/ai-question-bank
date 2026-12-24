@@ -181,10 +181,11 @@ student_token = student["token"]
 
 exam_ids = []
 question_ids = []
+private_node = None
 
 try:
     q1 = create_question(
-        admin_token,
+        teacher_token,
         "导出题一：2x + 3 = 11",
         "single_choice",
         [{"label": "A", "text": "2"}, {"label": "B", "text": "4"}],
@@ -201,16 +202,36 @@ try:
     )
     question_ids.extend([q1, q2])
 
-    # E1（契约 §8.1）：q1 直写授权 AI 解答副本（qdata/{qid}/ai_answer）
+    # 推荐的私人回复也不能自动进入公开副本。实际授权全程走 HTTP。
     db_path = os.getenv("DATABASE_PATH")
     assert db_path, "AI 解答测试需要 DATABASE_PATH"
     with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO qdata (key_name, value_name, value) "
-            "VALUES (?, 'ai_answer', ?)",
-            (str(q1), '{"answer":"官方 AI 解答：移项得 2x = 8","publisher":"admin:1","version":1}'),
-        )
-        conn.commit()
+        private_node = conn.execute(
+            "INSERT INTO conversation_nodes (conversation_id, owner_user_id, question_id, "
+            "role, content, status, is_recommended, created_at) "
+            "VALUES (?, ?, ?, 'assistant', '私聊标记', 'succeeded', 1, 1)",
+            (f"private-export-test-{q1}", student["user"]["id"], q1),
+        ).lastrowid
+
+    ai_path = f"/api/v1/questions/{q1}/ai-answer"
+    initial = {"question_version": 1, "revision": 0, "published": False, "answer": ""}
+    assert json_request(ai_path, teacher_token)[:2] == (200, initial)
+    payload = {"answer": "官方 AI 解答：移项得 2x = 8", "confirm": True,
+               "question_version": 1, "revision": 0}
+    for token, expected in [(None, 401), (admin_token, 403), (student_token, 403)]:
+        assert json_request(ai_path, token)[0] == expected
+        assert json_request(ai_path, token, "PUT", payload)[0] == expected
+        assert json_request(ai_path, token, "DELETE")[0] == expected
+    other = f"/api/v1/questions/{q2}/ai-answer"
+    assert json_request(other, teacher_token, "PUT", payload)[0] == 403
+    for bad in [{"confirm": False}, {"answer": " \n\t"}, {"answer": "x" * 32769},
+                {"publisher": "admin:1"}, {"node_id": private_node}, {"revision": 0.5}]:
+        assert json_request(ai_path, teacher_token, "PUT", {**payload, **bad})[0] == 400
+    status, state, _ = json_request(ai_path, teacher_token, "PUT", payload)
+    assert status == 200 and state["published"] and state["revision"] == 1, state
+    assert json_request(ai_path, teacher_token)[1] == state
+    assert json_request(ai_path, teacher_token, "PUT", payload)[0] == 409
+    assert "官方 AI 解答" not in raw_request(f"/api/v1/questions/{q1}", student_token)[2].decode()
 
     exam_id = create_exam(
         admin_token,
@@ -344,6 +365,41 @@ try:
     text = data.decode("utf-8")
     assert "AI 解答：官方 AI 解答：移项得 2x = 8" in text
     assert "AI 解答：（暂无已授权的 AI 解答）" in text
+    for fmt in ("markdown", "latex", "docx", "pdf"):
+        status, _, data = export_request(exam_id, fmt, student_token, "?ai=1")
+        assert status == 200, fmt
+        for label, visible in [("官方 AI 解答", True), ("私聊标记", False)]:
+            needle = label.encode("utf-16be").hex().upper().encode() if fmt == "pdf" else label.encode()
+            assert (needle in data) == visible, (fmt, label)
+
+    def batch_link(eid):
+        status, info, _ = json_request("/api/v1/exports", student_token, "POST",
+                                       {"exam_ids": [eid], "format": "markdown", "ai": True})
+        assert status == 201, info
+        path = "/api/v1/exports/" + info["export_job"]["job_id"]
+        assert json_request(path, student_token)[1]["export_job"]["status"] == "completed"
+        link = f"{path}/files/{eid}"
+        assert "官方 AI 解答" in raw_request(link, student_token)[2].decode()
+        return link
+
+    # 创建和重试由 exports 模块审计。轮询及下载不应产生额外写入。
+    audit_path = f"/api/v1/admin/audit-logs?module=exports&actor_id={student['user']['id']}"
+    status, before, _ = json_request(audit_path, admin_token)
+    assert status == 200, before
+    policy_file = batch_link(exam_id)
+    granted_file = batch_link(teacher_exam_id)
+    retry = policy_file.split("/files/")[0] + "/retry"
+    expect_error(retry, student_token, 400, "EXPORT_INVALID_REQUEST", "POST",
+                 {"invalid": "private-export-parameter"})
+    status, after, _ = json_request(audit_path, admin_token)
+    assert status == 200 and after["total"] == before["total"] + 3, after
+    events = after["logs"][:3]
+    assert [(e["action"], e["result"]) for e in events] == [
+        ("retry", "failure"), ("create", "success"), ("create", "success")
+    ], events
+    assert all(e["module"] == "exports" and e["actor_id"] == student["user"]["id"]
+               and e["target_id"] is None for e in events)
+    assert "private-export-parameter" not in json.dumps(events)
     expect_error(
         "/api/v1/exams/" + str(exam_id) + "/export/markdown/extra",
         admin_token,
@@ -381,6 +437,11 @@ try:
     )
     assert status == 200
     assert body["export_policy"] == {"allow_export": False, "allow_answers": True}
+    # 即使禁止下载，学生仍需在试卷详情读到当前限制。
+    status, visible_policy, _ = json_request(
+        "/api/v1/exams/" + str(exam_id) + "/export-policy", student_token
+    )
+    assert status == 200 and visible_policy["export_policy"] == body["export_policy"]
 
     expect_error(
         "/api/v1/exams/" + str(exam_id) + "/export/markdown",
@@ -400,6 +461,11 @@ try:
     )
     assert status == 200
     assert body["export_policy"] == {"allow_export": True, "allow_answers": False}
+    status, visible_policy, _ = json_request(
+        "/api/v1/exams/" + str(exam_id) + "/export-policy", student_token
+    )
+    assert status == 200 and visible_policy["export_policy"] == body["export_policy"]
+    expect_error(policy_file, student_token, 403, "EXPORT_FORBIDDEN")
 
     status, _, data = export_request(exam_id, "markdown", student_token)
     assert status == 200
@@ -421,6 +487,21 @@ try:
     assert status == 200
     text = data.decode("utf-8")
     assert "AI 解答：官方 AI 解答：移项得 2x = 8" in text
+
+    # 撤销必须阻止重放旧文件。重新发布后修改原题也必须使授权失效。
+    revoke = ai_path + "?question_version=1&revision=1"
+    assert json_request(revoke, teacher_token, "DELETE")[:2] == (200, {**initial, "revision": 2})
+    assert json_request(revoke, teacher_token, "DELETE")[0] == 409
+    assert json_request(ai_path, teacher_token, "PUT", payload)[0] == 409
+    expect_error(granted_file, student_token, 403, "EXPORT_FORBIDDEN")
+    text = export_request(teacher_exam_id, "markdown", student_token, "?ai=1")[2].decode()
+    assert "暂无已授权的 AI 解答" in text and "官方 AI 解答" not in text and "私聊标记" not in text
+    assert json_request(ai_path, teacher_token, "PUT", {**payload, "revision": 2})[0] == 200
+    assert json_request(f"/api/v1/questions/{q1}", teacher_token, "PUT", {"analysis": "修订解析"})[0] == 200
+    assert json_request(ai_path, teacher_token)[1] == {**initial, "question_version": 2, "revision": 3}
+    assert json_request(ai_path, teacher_token, "PUT", {**payload, "revision": 3})[0] == 409
+    text = export_request(teacher_exam_id, "markdown", student_token, "?ai=1")[2].decode()
+    assert "暂无已授权的 AI 解答" in text and "官方 AI 解答" not in text
 
     # 策略请求体校验
     for payload in (
@@ -457,10 +538,11 @@ try:
     db_path = os.getenv("DATABASE_PATH")
     assert db_path, "悬空引用测试需要 DATABASE_PATH"
     with sqlite3.connect(db_path) as conn:
-        conn.execute(
+        removed = conn.execute(
             "DELETE FROM qdata WHERE key_name=? AND value_name=?",
             (str(dangling_q), "content"),
         )
+        assert removed.rowcount == 1, "未找到本轮创建的题目，请核对测试实例端口和数据库"
         conn.commit()
     status, body, _ = json_request(
         "/api/v1/exams/" + str(dangling_exam) + "/export-policy", admin_token
@@ -540,6 +622,9 @@ try:
 
     print("PASS: 导出四格式、独立开关、策略、权限、错误码与文件名清洗")
 finally:
+    if private_node is not None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("DELETE FROM conversation_nodes WHERE id=?", (private_node,))
     for eid in exam_ids:
         raw_request("/api/v1/exams/" + str(eid), admin_token, method="DELETE")
     for qid in question_ids:

@@ -12,6 +12,7 @@
 #include "ai_client.h"
 #include "db_pool.h"
 #include "teacher_api.h"
+#include "quota.h"
 #include "audit.h"
 
 enum TaskState { TASK_RESERVED, TASK_QUEUED, TASK_ACTIVE, TASK_FINALIZING, TASK_DONE };
@@ -182,8 +183,13 @@ static void persist_chat(sqlite3 *db, const ChatTask *task) {
     if (json == NULL) return;
     cJSON *job = cJSON_GetObjectItemCaseSensitive(json, "job_id");
     cJSON *conversation = cJSON_GetObjectItemCaseSensitive(json, "conversation_id");
+    cJSON *mode = cJSON_GetObjectItemCaseSensitive(json, "mode");
     cJSON *state = cJSON_GetObjectItemCaseSensitive(json, "status");
     cJSON *reply = cJSON_GetObjectItemCaseSensitive(json, "reply");
+    if (task->status >= 200 && task->status < 300 && cJSON_IsString(job) &&
+        quota_receipt(db, task->request.charge_id, task->request.user_id, job->valuestring,
+                      cJSON_GetObjectItemCaseSensitive(json, "usage")))
+        fprintf(stderr, "[chat-executor] quota_receipt_failed\n");
     int rc = 0;
     if (strcmp(task->request.method, "POST") == 0) {
         if (cJSON_IsString(job) && cJSON_IsString(conversation) && task->request.message != NULL) {
@@ -194,6 +200,7 @@ static void persist_chat(sqlite3 *db, const ChatTask *task) {
                 .question_id = task->request.question_id,
                 .parent_node_id = task->request.parent_node_id,
                 .message = task->request.message,
+                .mode = cJSON_IsString(mode) ? mode->valuestring : NULL,
             };
             rc = conversation_begin(db, &turn);
         }

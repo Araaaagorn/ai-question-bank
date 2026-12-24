@@ -105,7 +105,8 @@ static int option_line(Line l, char *label, Line *text) {
 /* ── 题目块：一题的中间形态 ── */
 
 typedef struct {
-    Buf content, answer, analysis, points;
+    Buf content, answer, analysis, points, tags;
+    int difficulty;
     cJSON *options;     /* 延迟创建；存在选项即单选题 */
 } Block;
 
@@ -114,6 +115,7 @@ static void block_reset(Block *b) {
     free(b->answer.data);
     free(b->analysis.data);
     free(b->points.data);
+    free(b->tags.data);
     cJSON_Delete(b->options);
     memset(b, 0, sizeof *b);
 }
@@ -121,7 +123,7 @@ static void block_reset(Block *b) {
 /* 完全无内容的块（标题前导、连续空行）不产生题目。 */
 static int block_empty(const Block *b) {
     return !b->content.len && !b->answer.len && !b->analysis.len && !b->points.len &&
-           (!b->options || !cJSON_GetArraySize(b->options));
+           !b->tags.len && !b->difficulty && (!b->options || !cJSON_GetArraySize(b->options));
 }
 
 static int add_field(cJSON *q, const char *name, cJSON *value) {
@@ -211,6 +213,12 @@ static cJSON *block_to_json(Block *b) {
         cJSON_Delete(q);
         return NULL;
     }
+    if ((b->difficulty && !cJSON_AddNumberToObject(q, "difficulty", b->difficulty)) ||
+        (b->tags.len && (!cJSON_AddArrayToObject(q, "tags") ||
+         !split_points(b->tags.data, cJSON_GetObjectItemCaseSensitive(q, "tags"))))) {
+        cJSON_Delete(q);
+        return NULL;
+    }
     return q;
 }
 
@@ -248,8 +256,9 @@ static int option_add(Block *b, char label, Line optext) {
 }
 
 cJSON *question_import_parse(const char *format, const char *text, const char **error) {
-    if (!format || (strcmp(format, "markdown") && strcmp(format, "text"))) {
-        *error = "format 仅支持 markdown 或 text";
+    int latex = format && !strcmp(format, "latex");
+    if (!format || (!latex && strcmp(format, "markdown") && strcmp(format, "text"))) {
+        *error = "format 仅支持 markdown、text 或 latex";
         return NULL;
     }
     if (!text || !*text) {
@@ -275,20 +284,37 @@ cJSON *question_import_parse(const char *format, const char *text, const char **
     Block cur;
     memset(&cur, 0, sizeof cur);
 
+    int inside = !latex && !by_heading;
     const char *cursor = text;
     while (*cursor) {
         Line line = trim_line(next_line(&cursor));
+        if (latex) {
+            static const char begin[] = "\\begin{question}", end[] = "\\end{question}";
+            if (line.n == sizeof(begin) - 1 && !memcmp(line.p, begin, line.n)) {
+                if (inside) goto malformed;
+                inside = 1;
+                continue;
+            }
+            if (line.n == sizeof(end) - 1 && !memcmp(line.p, end, line.n)) {
+                if (!inside || block_empty(&cur)) goto malformed;
+                if (!block_flush(&cur, out)) goto oom;
+                inside = 0;
+                continue;
+            }
+        }
         if (!line.n) {                      /* 空行：空行分题模式下为题间分隔 */
-            if (!by_heading && !block_flush(&cur, out)) goto oom;
+            if (!latex && !by_heading && !block_flush(&cur, out)) goto oom;
             continue;
         }
         if (by_heading && heading_level(line)) {   /* 标题分题：新标题开始新题 */
+            inside = 1;
             if (!block_flush(&cur, out)) goto oom;
             size_t skip = (size_t)heading_level(line);
             Line title = trim_line((Line){line.p + skip, line.n - skip});
             if (title.n && !content_line(&cur, title)) goto oom;
             continue;
         }
+        if (!inside) continue;
         Line plain = unbold(line), value;
         if (marker_value(plain, "【答案】", 1, &value) || marker_value(plain, "答案", 0, &value)) {
             cur.answer.len = 0;             /* 重复标记：后者覆盖 */
@@ -301,7 +327,12 @@ cJSON *question_import_parse(const char *format, const char *text, const char **
             if (!buf_join(&cur.points, "，", value.p, value.n)) goto oom;
         } else if (marker_value(plain, "【难度】", 1, &value) ||
                    marker_value(plain, "难度", 0, &value)) {
-            /* 题目暂无 difficulty 字段，识别后忽略，避免污染题干。 */
+            /* 旧资料可能写“简单”等描述，保留忽略此类标记的兼容行为。 */
+            if (value.n && isdigit((unsigned char)value.p[0]))
+                cur.difficulty = value.n == 1 && value.p[0] != '0' ? value.p[0] - '0' : -1;
+        } else if (marker_value(plain, "【标签】", 1, &value) ||
+                   marker_value(plain, "标签", 0, &value)) {
+            if (!buf_join(&cur.tags, "，", value.p, value.n)) goto oom;
         } else {
             char label;
             Line optext;
@@ -310,6 +341,7 @@ cJSON *question_import_parse(const char *format, const char *text, const char **
             } else if (!content_line(&cur, plain)) goto oom;
         }
     }
+    if (latex && inside) goto malformed;
     if (!block_flush(&cur, out)) goto oom;
     block_reset(&cur);
 
@@ -325,6 +357,12 @@ cJSON *question_import_parse(const char *format, const char *text, const char **
         return NULL;
     }
     return out;
+
+malformed:
+    block_reset(&cur);
+    cJSON_Delete(out);
+    *error = "请让每道非空题目由独占一行的 \\begin{question} 与 \\end{question} 包围";
+    return NULL;
 
 oom:
     block_reset(&cur);

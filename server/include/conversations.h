@@ -21,6 +21,7 @@ typedef struct {
     int question_id;
     sqlite3_int64 parent_node_id;  /* 0 = 线性续接（接到最后一条 assistant） */
     const char *message;           /* user 节点内容 */
+    const char *mode;              /* Pi 选定的教学模式，随首问持久化 */
 } ConversationTurn;
 
 /* POST /chat 返回 202 之后调用。按 (conversation_id, job_id, role) 幂等：

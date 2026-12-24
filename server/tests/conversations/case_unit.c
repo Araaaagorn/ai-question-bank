@@ -13,6 +13,7 @@
 
 #include "cJSON.h"
 #include "config.h"
+#include "quota.h"
 #include "conversations.h"
 
 static int total_pass = 0;
@@ -55,14 +56,18 @@ static void setup(sqlite3 **out) {
     const char *schema =
         "CREATE TABLE users(key_name TEXT,value_name TEXT,value TEXT);"
         "INSERT INTO users VALUES('u1','id','1'),('u1','name','学生甲'),"
-        " ('u2','id','2'),('u2','name','学生乙'),('t2','id','2'),('t2','name','张老师');"
-        "CREATE TABLE teacher_ai_credentials(teacher_id INTEGER PRIMARY KEY,model TEXT NOT NULL,enabled INTEGER NOT NULL);"
-        "INSERT INTO teacher_ai_credentials VALUES(2,'deepseek-chat',1);"
+        " ('u2','id','3'),('u2','name','学生乙'),('t2','id','2'),('t2','name','张老师'),"
+        " ('t2','role','teacher');"
+        "CREATE TABLE teacher_ai_credentials(teacher_id INTEGER PRIMARY KEY,owner_key TEXT NOT NULL,"
+        " model TEXT NOT NULL,enabled INTEGER NOT NULL);"
+        "INSERT INTO teacher_ai_credentials VALUES(2,'t2','deepseek-chat',1);"
         "CREATE TABLE teacher_ai_usage(student_id INTEGER,teacher_id INTEGER,day INTEGER,used INTEGER,"
         " PRIMARY KEY(student_id,teacher_id,day));"
         "CREATE TABLE submissions(id INTEGER PRIMARY KEY,student_id INTEGER,status TEXT,content TEXT,"
         " approved_question_id INTEGER,target_question_id INTEGER,updated_at INTEGER);";
-    if (exec_sql(db, schema) != 0) {
+    if (exec_sql(db, schema) != 0 ||
+        exec_sql(db, "CREATE TABLE teacher_ai_charges(id INTEGER PRIMARY KEY,student_id INTEGER,teacher_id INTEGER,day INTEGER,released INTEGER)") != 0 ||
+        quota_init(db) != 0) {
         fprintf(stderr, "schema failed\n");
         exit(2);
     }
@@ -76,10 +81,25 @@ static void test_init(sqlite3 *db) {
     PASS();
 }
 
+static void test_mode_upgrade(sqlite3 *db) {
+    TEST("迁移旧节点表时保留历史并兼容缺失的教学模式");
+    /* 这个测试在最后执行，仅移除测试内存库中本次新增的列来模拟升级。 */
+    ASSERT_TRUE(exec_sql(db, "ALTER TABLE conversation_nodes DROP COLUMN teaching_mode") == 0,
+                "模拟旧表结构");
+    ASSERT_TRUE(conversations_init(db) == 0 && conversations_init(db) == 0, "升级应幂等");
+    int status = 0;
+    cJSON *tree = conversation_tree(db, 1, "c-1", &status);
+    ASSERT_TRUE(tree && status == 200 && cJSON_GetArraySize(item(tree, "nodes")) == 3,
+                "旧消息不丢失");
+    ASSERT_TRUE(text_of(tree, "mode") && !strcmp(text_of(tree, "mode"), "solve"), "旧模式回退");
+    cJSON_Delete(tree);
+    PASS();
+}
+
 static void test_nodes(sqlite3 *db) {
     TEST("首问落根节点 + 成功才写助手节点 + 按 job/role 去重");
     ConversationTurn turn = {.conversation_id = "c-1", .job_id = "j-1", .user_id = 1,
-                             .question_id = 7, .parent_node_id = 0, .message = "第一问"};
+                             .question_id = 7, .parent_node_id = 0, .message = "第一问", .mode = "hint"};
     ASSERT_TRUE(conversation_begin(db, &turn) == 0, "首次写入 user 节点");
     ASSERT_TRUE(conversation_begin(db, &turn) == 0, "重复回执不应报错");
     ASSERT_TRUE(count(db, "SELECT count(*) FROM conversation_nodes") == 1, "重复回执只能有一个 user 节点");
@@ -108,6 +128,8 @@ static void test_tree(sqlite3 *db) {
     int status = 0;
     cJSON *tree = conversation_tree(db, 1, "c-1", &status);
     ASSERT_TRUE(tree != NULL && status == 200, "本人应能读到节点树");
+    ASSERT_TRUE(cJSON_IsString(item(tree, "mode")) && !strcmp(item(tree, "mode")->valuestring, "hint"),
+                "历史节点树应返回首问时的教学模式");
     cJSON *nodes = item(tree, "nodes");
     cJSON *edges = item(tree, "edges");
     ASSERT_TRUE(cJSON_GetArraySize(nodes) == 3, "应有 3 个节点");
@@ -242,6 +264,37 @@ static void test_me(sqlite3 *db) {
     PASS();
 }
 
+static void test_quota_identity(sqlite3 *db) {
+    TEST("只列出身份与凭证均有效的教师，恢复后不重置已用次数");
+    const struct { const char *sql; int visible; } cases[] = {
+        {"INSERT INTO users VALUES('t2','status','disabled')", 0},
+        {"UPDATE users SET value='active' WHERE key_name='t2' AND value_name='status'", 1},
+        {"UPDATE users SET value='student' WHERE key_name='t2' AND value_name='role'", 0},
+        {"UPDATE users SET value='teacher' WHERE key_name='t2' AND value_name='role'", 1},
+        {"UPDATE teacher_ai_credentials SET enabled=0", 0},
+        {"UPDATE teacher_ai_credentials SET enabled=1,owner_key='u2'", 0},
+        {"UPDATE teacher_ai_credentials SET owner_key='t2'", 1},
+        {"INSERT INTO users VALUES('duplicate','id','2')", 0},
+        {"DELETE FROM users WHERE key_name='duplicate'", 1}
+    };
+    AppConfig cfg = {0};
+    cfg.ai_student_daily_limit = 20;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        ASSERT_TRUE(exec_sql(db, cases[i].sql) == 0, "切换身份或凭证");
+        int status = 0;
+        cJSON *quota = me_quota(db, 1, &cfg, &status);
+        cJSON *teachers = item(quota, "teachers");
+        cJSON *t = cJSON_GetArrayItem(teachers, 0);
+        int ok = status == 200 && cJSON_IsArray(teachers) &&
+                 cJSON_GetArraySize(teachers) == cases[i].visible &&
+                 (!cases[i].visible || (text_of(t, "name") && !strcmp(text_of(t, "name"), "张老师") &&
+                    cJSON_GetNumberValue(item(t, "remaining")) == 17));
+        cJSON_Delete(quota);
+        ASSERT_TRUE(ok, "个人中心教师可见范围及恢复后的余额");
+    }
+    PASS();
+}
+
 int main(void) {
     sqlite3 *db = NULL;
     setup(&db);
@@ -251,6 +304,8 @@ int main(void) {
     test_history(db);
     test_notifications(db);
     test_me(db);
+    test_quota_identity(db);
+    test_mode_upgrade(db);
     sqlite3_close(db);
     printf("通过: %d  失败: %d\n", total_pass, total_fail);
     return total_fail == 0 ? 0 : 1;
