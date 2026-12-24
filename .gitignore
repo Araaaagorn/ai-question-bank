@@ -14,6 +14,7 @@ server/bin/
 
 # ============ 运行时数据（不入库） ============
 data/
+/.delivery/
 server/data/
 *.db
 *.db-journal
