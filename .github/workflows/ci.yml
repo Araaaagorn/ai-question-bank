@@ -34,6 +34,7 @@ jobs:
           python3 -B scripts/test_reconcile_usage.py
           python3 -B scripts/test_extract_questions.py
           python3 -B scripts/test_duplicate_search.py
+          python3 -B scripts/test_run_local.py
           python3 -B scripts/verify_recovery.py
 
   # 前端静态页：无构建链，make -C web 分派语法检查与 Node stub 测试

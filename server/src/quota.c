@@ -275,20 +275,31 @@ static int donate(sqlite3 *db, int user, const AppConfig *cfg, const cJSON *body
         strlen(idem) > 80 || strspn(idem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != strlen(idem))
         return 400;
     sqlite3_stmt *s = NULL;
-    if (prepare(db, "SELECT id,teacher_id,amount FROM ai_donations WHERE student_id=? AND idem=?", &s)) return 503;
+    if (prepare(db, "SELECT id,teacher_id,amount,day FROM ai_donations WHERE student_id=? AND idem=?", &s)) return 503;
     sqlite3_bind_int(s, 1, user);
     sqlite3_bind_text(s, 2, idem, -1, SQLITE_STATIC);
     int rc = sqlite3_step(s);
     int replay = rc == SQLITE_ROW;
-    sqlite3_int64 id = 0;
+    sqlite3_int64 id = 0, expires = (day + 1) * 86400 - 28800;
     if (rc == SQLITE_ROW) {
+        /* 响应丢失后的确认必须返回原流水，即使跨日或站点已停止新转赠。 */
         id = sqlite3_column_int64(s, 0);
+        expires = (sqlite3_column_int64(s, 3) + 1) * 86400 - 28800;
         int match = teacher == sqlite3_column_int(s, 1) && amount == sqlite3_column_int(s, 2);
         sqlite3_finalize(s);
         if (!match) { *code = "IDEMPOTENCY_CONFLICT"; return 409; }
     } else {
         sqlite3_finalize(s);
         if (rc != SQLITE_DONE) return 503;
+        /* 新客户端绑定 /me/quota 的结算日。旧请求未落库时不能消耗次日额度。
+         * 不用 cJSON.valueint 读取 Unix 秒，以支持 2038 年后的时间。 */
+        const cJSON *deadline = cJSON_GetObjectItemCaseSensitive(body, "expires_at");
+        if (deadline) {
+            double value = cJSON_GetNumberValue(deadline);
+            if (!(value > 0 && value <= 9007199254740991.0) || (sqlite3_int64)value != value)
+                return 400;
+            if ((sqlite3_int64)value != expires) { *code = "DONATION_EXPIRED"; return 409; }
+        }
         if (!donations_enabled()) { *code = "DONATIONS_DISABLED"; return 403; }
         if (prepare(db, "SELECT 1 FROM teacher_ai_credentials WHERE teacher_id=?1 AND enabled=1"
             " AND owner_key IN (" ACTIVE_IDENTITY_SQL("?1", "'teacher'") ")", &s)) return 503;
@@ -313,7 +324,8 @@ static int donate(sqlite3 *db, int user, const AppConfig *cfg, const cJSON *body
     cJSON *gift = cJSON_AddObjectToObject(out, "donation");
     if (!gift || !cJSON_AddNumberToObject(gift, "id", (double)id) ||
         !cJSON_AddNumberToObject(gift, "teacher_id", teacher) ||
-        !cJSON_AddNumberToObject(gift, "amount", amount)) return 503;
+        !cJSON_AddNumberToObject(gift, "amount", amount) ||
+        !cJSON_AddNumberToObject(gift, "expires_at", (double)expires)) return 503;
     return replay ? 200 : 201;
 }
 
@@ -337,7 +349,7 @@ static int dashboard(sqlite3 *db, const AppConfig *cfg, const SessionInfo *actor
     return 200;
 }
 
-int quota_request(sqlite3 *db, const AppConfig *cfg, const SessionInfo *actor,
+int quota_request(sqlite3 *db, const AppConfig *cfg, const char *token, const SessionInfo *actor,
                   const char *path, const cJSON *body, cJSON **out, const char **code) {
     *code = "QUOTA_UNAVAILABLE";
     *out = cJSON_CreateObject();
@@ -352,8 +364,14 @@ int quota_request(sqlite3 *db, const AppConfig *cfg, const SessionInfo *actor,
     if (run(db, body ? "BEGIN IMMEDIATE" : "BEGIN")) return 503;
     sqlite3_int64 now = (sqlite3_int64)time(NULL), day = (now + 28800) / 86400;
     int status = 200;
-    if (!active(db, actor->user_id, actor->role)) { status = 403; *code = "FORBIDDEN"; }
-    else if (limits) {
+    /* 等待写锁时，原会话可能因退出或改密而撤销，账号本身仍然正常。
+     * 在同一事务内重读原令牌，核对最初的身份后才能写规则或转赠。 */
+    SessionInfo current;
+    if (session_lookup(db, token, &current) || current.user_id != actor->user_id ||
+        strcmp(current.role, actor->role)) {
+        status = 401;
+        *code = "UNAUTHORIZED";
+    } else if (limits) {
         if (body) status = save_limit(db, actor, body, code);
         if (status == 200) status = dashboard(db, cfg, actor, *out, day);
     } else if (gifts && body) status = donate(db, actor->user_id, cfg, body, day, now, *out, code);

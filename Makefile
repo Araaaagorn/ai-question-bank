@@ -52,6 +52,7 @@ test:    $(addprefix test-,$(MODULES))
 	python3 -B scripts/test_reconcile_usage.py
 	python3 -B scripts/test_extract_questions.py
 	python3 -B scripts/test_duplicate_search.py
+	python3 -B scripts/test_run_local.py
 	python3 -B scripts/verify_recovery.py
 build:   $(addprefix build-,$(MODULES))
 clean:   $(addprefix clean-,$(MODULES))

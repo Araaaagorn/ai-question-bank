@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, ProxyHandler
 
@@ -210,11 +211,18 @@ console.log('frontend teacher API client passed');
             today_usage=expect(base,rules,200,token=teacher)[0]['today'][0]
             assert today_usage['own']==1 and today_usage['tokens'] is not None,today_usage
             expect(base,rules,200,'PUT',{'scope':'student','target_id':student_id,'calls':5},teacher)
-            gift={'teacher_id':2,'amount':2,'idempotency_key':'once-per-click'}
+            reset=expect(base,'/api/v1/me/quota',200,token=student)[0]['reset_at']
+            expires=int(datetime.fromisoformat(reset.replace('Z','+00:00')).timestamp())
+            gift={'teacher_id':2,'amount':2,'idempotency_key':'once-per-click','expires_at':expires}
+            for invalid in (None, str(expires), expires+0.5):
+                expect(base,gifts,400,'POST',{**gift,'expires_at':invalid},student,'INVALID_REQUEST')
+            for stale in (expires-86400,expires+86400):
+                expect(base,gifts,409,'POST',{**gift,'expires_at':stale},student,'DONATION_EXPIRED')
             with ThreadPoolExecutor(max_workers=3) as pool:
                 replay=list(pool.map(lambda _:request(base,gifts,'POST',gift,student),range(3)))
             assert sorted(x[0] for x in replay)==[200,200,201],replay
             assert len({x[1]['donation']['id'] for x in replay})==1
+            assert all(x[1]['donation']['expires_at']==expires for x in replay)
             expect(base,gifts,409,'POST',{**gift,'amount':1},student,'IDEMPOTENCY_CONFLICT')
             expect(base,gifts,400,'POST',{**gift,'idempotency_key':'new-click'},student,'DONATION_INSUFFICIENT_QUOTA')
             assert expect(base,gifts,200,token=student_b)[0]['donations']==[]

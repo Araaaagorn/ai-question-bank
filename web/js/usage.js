@@ -10,6 +10,7 @@ const UsagePage = (() => {
   const errors = {
     DONATION_INSUFFICIENT_QUOTA: '可转赠次数不足，请刷新余额。',
     DONATIONS_DISABLED: '当前未开启转赠。',
+    DONATION_EXPIRED: '原请求已到期，未创建转赠，请核对今日余额。',
     QUOTA_TARGET_UNAVAILABLE: '对象不存在、已停用或不属于当前教师。',
     QUOTA_PRICE_REQUIRED: '未配置统一参考价，请留空参考预算。',
     INVALID_REQUEST: '请检查编号、次数或预算范围。',
@@ -22,6 +23,7 @@ const UsagePage = (() => {
     if (!token || API.getToken() !== token) throw new Error('登录状态已改变，请重新登录。');
     const response = await fetch('/api/v1' + path, {
       method, cache: 'no-store',
+      signal: path === '/donations' && method === 'POST' ? globalThis.AbortSignal?.timeout?.(30000) : undefined,
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       body: data ? JSON.stringify(data) : undefined
     });
@@ -30,7 +32,8 @@ const UsagePage = (() => {
       throw new Error('登录已过期。');
     }
     const result = await response.json();
-    if (!response.ok) throw new Error(errors[result.code] || result.error || '操作失败，请刷新后重试。');
+    if (!response.ok) throw Object.assign(new Error(errors[result.code] || result.error || '操作失败，请刷新后重试。'),
+      {status:response.status, code:result.code});
     return result;
   }
   const scopeName = {teacher: '教师默认（每人）', student: '学生例外', question: '题目共享', pool: '教师总上限'};
@@ -147,20 +150,131 @@ const UsagePage = (() => {
       table([admin ? '教师 ID' : '学生 ID','次数'], byPeer.map(o => [o.teacher_id || o.student_id,count(o.calls)])) +
       '</div></section>';
   }
-  function giftForm(opts, teachers) {
-    const eligible = teachers.filter(t => t.remaining > 0);
-    let form;
-    if (!opts.donations_enabled) form = '<p>当前站点未开启转赠。</p>';
-    else if (!eligible.length) form = '<p>暂无可转赠次数。教师需要先启用 AI 配置，学生当天还需有个人剩余额度。</p>';
-    else form = '<form class="account-row" id="donateForm"><label>接收教师<select id="donateTeacher">' +
+  function giftForm(teachers) {
+    return '<section class="account-card"><h3>转赠今日 AI 次数</h3><div id="donateAction"></div></section>' +
+      '<section class="account-card"><h3>今日个人额度</h3>' + table(['教师','上限','个人调用','已转赠','剩余'],
+        teachers.map(t => [(t.name || '教师') + ' #' + t.teacher_id,t.limit,t.call_count,t.donated,t.remaining])) + '</section>';
+  }
+
+  // 每个学生同一时间只允许一笔待确认转赠。确认后留下版本标记，阻止旧标签页拿空表单再发一笔。
+  const giftSlot = id => 'aqb.donation.v1.' + id;
+  function readPending(raw, studentId) {
+    if (raw === null || /^done:[a-f0-9]{32}$/.test(raw)) return null;
+    const {student_id,teacher_id,amount,expires_at,idempotency_key} = JSON.parse(raw);
+    if (student_id !== studentId || !Number.isSafeInteger(teacher_id) || teacher_id <= 0 ||
+        !Number.isSafeInteger(amount) || amount < 1 || amount > 10000 ||
+        !Number.isSafeInteger(expires_at) || expires_at <= 0 || !Number.isFinite(new Date(expires_at * 1000).getTime()) ||
+        typeof idempotency_key !== 'string' || !/^[a-f0-9]{32}$/.test(idempotency_key)) throw new Error('无效的转赠记录');
+    return {teacher_id,amount,expires_at,idempotency_key};
+  }
+  // 已进入业务判定且明确被拒，才可以结束这笔操作。登录过期、网络错误或服务端异常均保留原键。
+  const rejectedGift = {
+    INVALID_REQUEST: 400, DONATION_INSUFFICIENT_QUOTA: 400, DONATIONS_DISABLED: 403,
+    QUOTA_TARGET_UNAVAILABLE: 404, IDEMPOTENCY_CONFLICT: 409, DONATION_EXPIRED: 409
+  };
+  async function postGift(slot, studentId, snapshot, body, active) {
+    return navigator.locks.request(slot, {ifAvailable: true}, async lock => {
+      if (!active()) return;
+      if (!lock) return {message:'另一页面正在确认转赠，请稍后刷新。'};
+      if (localStorage.getItem(slot) !== snapshot) return {refresh:true, message:'转赠状态已变更，请核对最新流水。'};
+      if (!body.idempotency_key) {
+        if (Date.now() >= body.expires_at * 1000) return {refresh:true, message:'已跨过上海午夜，请重新核对今日余额。'};
+        body.idempotency_key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          n => n.toString(16).padStart(2,'0')).join('');
+        snapshot = JSON.stringify({student_id:studentId, ...body});
+        localStorage.setItem(slot, snapshot);
+        if (localStorage.getItem(slot) !== snapshot) throw new Error('转赠记录未保存');
+      }
+      if (!active()) return;
+      let message;
+      try {
+        const {donation} = await request('/donations', 'POST', body);
+        if (!Number.isSafeInteger(donation?.id) || donation.id <= 0 || donation.teacher_id !== body.teacher_id ||
+            donation.amount !== body.amount || donation.expires_at !== body.expires_at) throw new Error('转赠回执不匹配');
+        message = '已确认转赠 ' + body.amount + ' 次，流水号 #' + donation.id + '。';
+      } catch (err) {
+        if (!err.status || rejectedGift[err.code] !== err.status)
+          return {message:'尚未确认转赠结果，请在当前浏览器重试原请求。'};
+        message = err.message;
+      }
+      if (localStorage.getItem(slot) === snapshot) localStorage.setItem(slot, 'done:' + body.idempotency_key);
+      return {refresh:true, message};
+    });
+  }
+  function bindDonation(opts, data, studentId, epoch) {
+    const slot = giftSlot(studentId);
+    const box = $('donateAction');
+    if (!Number.isSafeInteger(studentId) || studentId < 1) {
+      box.textContent = '无法核实学生账号，请重新登录。';
+      return;
+    }
+    const active = () => generation === epoch && location.hash === '#usage' && currentToken &&
+      currentToken === API.getToken() && API.getUser()?.role === 'student' && API.getUser().id === studentId;
+    const reset = Math.floor(Date.parse(data.reset_at) / 1000);
+    let snapshot, pending;
+    try {
+      snapshot = localStorage.getItem(slot);
+      pending = readPending(snapshot, studentId);
+    } catch {
+      box.textContent = '无法读取本机转赠记录，已暂停转赠。请检查浏览器存储并核对流水。';
+      return;
+    }
+    if (!pending && !opts.donations_enabled) { box.textContent = '当前站点未开启转赠。'; return; }
+    if (!globalThis.navigator?.locks?.request || !Number.isSafeInteger(reset)) {
+      box.textContent = '转赠需要支持 Web Locks 的浏览器和有效的额度日期。请通过 HTTPS 或 localhost 访问并刷新。';
+      return;
+    }
+    async function submit(button, body, prompt) {
+      if (button.disabled || !active() || !confirm(prompt)) return;
+      button.disabled = true;
+      if (!pending) $('donateTeacher').disabled = $('donateAmount').disabled = true;
+      $('usageStatus').textContent = '正在确认转赠…';
+      let result;
+      try {
+        result = await postGift(slot, studentId, snapshot, body, active);
+      } catch {
+        if (active()) {
+          $('usageStatus').textContent = '无法安全保存转赠状态，已暂停。请检查浏览器存储并核对流水。';
+          box.textContent = '请在核对后刷新页面。';
+        }
+        return;
+      }
+      if (!active() || !result) return;
+      if (result.refresh) return show(result.message);
+      $('usageStatus').textContent = result.message;
+      bindDonation(opts, data, studentId, epoch);
+    }
+    if (pending) {
+      const expired = pending.expires_at < reset;
+      const detail = '向教师 #' + pending.teacher_id + ' 转赠 ' + pending.amount +
+        ' 次（上海时间 ' + time(pending.expires_at) + ' 到期）';
+      const label = expired ? '核对已到期请求' : '重试原转赠';
+      box.innerHTML = '<p>待确认：' + escapeHtml(detail) + '。' +
+        (expired ? '只核对原流水，不会动用今天的额度。' : '已成功的请求不会重复扣减。若此前未成功，本次将提交原转赠。') +
+        '</p><button class="btn btn-primary" type="button" id="donateRetry">' + label + '</button>';
+      const retry = $('donateRetry');
+      retry.onclick = () => submit(retry, pending, label + '：' + detail + '？');
+      return;
+    }
+    const eligible = data.teachers.filter(t => t.remaining > 0);
+    if (!eligible.length) {
+      box.textContent = '暂无可转赠次数。教师需要先启用 AI 配置，学生当天还需有个人剩余额度。';
+      return;
+    }
+    box.innerHTML = '<form class="account-row" id="donateForm"><label>接收教师<select id="donateTeacher">' +
       eligible.map(t => '<option value="' + t.teacher_id + '">' + escapeHtml(t.name || '教师') +
         ' #' + t.teacher_id + ' · 可转赠 ' + t.remaining + ' 次</option>').join('') +
       '</select></label><label>转赠次数<input type="number" min="1" id="donateAmount" value="1" required></label>' +
       '<button class="btn btn-primary" id="donateSubmit">确认转赠</button></form>' +
       '<p>仅转赠该教师名下的个人剩余次数，提交后无法撤销。接收教师本人可使用，上海时间午夜失效。无需付款或提供 API 密钥。</p>';
-    return '<section class="account-card"><h3>转赠今日 AI 次数</h3>' + form + '</section>' +
-      '<section class="account-card"><h3>今日个人额度</h3>' + table(['教师','上限','个人调用','已转赠','剩余'],
-        teachers.map(t => [(t.name || '教师') + ' #' + t.teacher_id,t.limit,t.call_count,t.donated,t.remaining])) + '</section>';
+    const teacher = $('donateTeacher'), amount = $('donateAmount'), button = $('donateSubmit');
+    teacher.onchange = () => { amount.max = eligible.find(t => t.teacher_id === Number(teacher.value)).remaining; };
+    teacher.onchange();
+    $('donateForm').onsubmit = event => {
+      event.preventDefault();
+      const body = {teacher_id:Number(teacher.value), amount:Number(amount.value), expires_at:reset};
+      return submit(button, body, '确认新转赠给教师 #' + body.teacher_id + '，共 ' + body.amount + ' 次当日额度？提交后不可撤销。');
+    };
   }
   function gifts(log, usage, student) {
     const ledger = '<section class="account-card"><h3>' + (student ? '发出' : '收到') + '的转赠</h3>' +
@@ -183,29 +297,7 @@ const UsagePage = (() => {
       }
     }
   }
-  function bind(opts, admin, student, teachers, epoch) {
-    if (student) {
-      if (!$('donateForm')) return;
-      let last = '';
-      let key;
-      const update = () => {
-        $('donateAmount').max = teachers.find(t => t.teacher_id === Number($('donateTeacher').value)).remaining;
-      };
-      $('donateTeacher').onchange = update;
-      update();
-      $('donateForm').onsubmit = e => {
-        e.preventDefault();
-        const teacher = Number($('donateTeacher').value), amount = Number($('donateAmount').value);
-        if (!confirm('向教师 #' + teacher + ' 转赠 ' + amount + ' 次当日额度？提交后不可撤销。')) return;
-        if (last !== teacher + '-' + amount) {
-          last = teacher + '-' + amount;
-          key = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
-        }
-        save($('donateSubmit'), '/donations','POST',{teacher_id:teacher,amount,idempotency_key:key},
-          '已转赠 ' + amount + ' 次，余额与记录已刷新。',epoch);
-      };
-      return;
-    }
+  function bindRules(opts, admin, epoch) {
     if (!$('limitForm')) return;
     const scopeChanged = () => {
       const scope = $('limitScope').value;
@@ -248,15 +340,19 @@ const UsagePage = (() => {
       const [opts,data,log,usage] = await Promise.all([
         request('/ai/quotas'),request(student ? '/me/quota' : admin ? '/admin/usage-stats' : '/teacher/ai-usage'),
         admin ? null : request('/donations'),student || admin ? null : request('/teacher/donation-usage')]);
-      if (epoch !== generation || currentToken !== API.getToken()) return;
+      if (epoch !== generation || currentToken !== API.getToken() || user?.id !== API.getUser()?.id ||
+          user?.role !== API.getUser()?.role) return;
       $('usageStatus').textContent = opts.teacher_mode ? message : '当前采用平台授权模式，教师额度设置和转赠不可用。下方保留历史记录。';
-      $('usageBody').innerHTML = student ? giftForm(opts,data.teachers) + gifts(log,null,true) :
+      $('usageBody').innerHTML = student ? giftForm(data.teachers) + gifts(log,null,true) :
         report(opts,data,admin) + (opts.teacher_mode ? fields(opts,admin) : '') +
         (admin ? '' : gifts(log,usage,false)) + trend(data,admin);
-      if (!student) bindExport(opts.today[0], data, user, epoch);
-      bind(opts,admin,student,data.teachers,epoch);
+      if (student) bindDonation(opts, data, user.id, epoch);
+      else {
+        bindExport(opts.today[0], data, user, epoch);
+        bindRules(opts, admin, epoch);
+      }
     } catch (e) {
-      if (epoch === generation) $('usageStatus').textContent = e.message + ' 请检查服务连接后刷新。';
+      if (epoch === generation) $('usageStatus').textContent = message + e.message + ' 请检查服务连接后刷新。';
     }
   }
   window.addEventListener('storage', event => {
@@ -264,6 +360,9 @@ const UsagePage = (() => {
       hide();
       ChatPage.resetConversations();
       navigate('#login');
+    } else if (currentToken && currentToken === API.getToken() && location.hash === '#usage' &&
+               API.getUser()?.role === 'student' && event.key === giftSlot(API.getUser().id)) {
+      show('转赠状态已变更，请核对最新流水。');
     }
   });
   return {hide,show};

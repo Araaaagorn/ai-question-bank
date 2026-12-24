@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 import urllib.request
-import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 ROLES = ('admin', 'teacher', 'student')
@@ -56,7 +55,8 @@ def main():
         sys.exit('请先构建 C 与 Pi，见 docs/deployment.md')
     # Neither process imports an existing .env. In particular, Pi never inherits the master key.
     common = {'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'AI_ROUTING_MODE': 'teacher',
-              'AI_SERVICE_TOKEN': config['token']}
+              'AI_SERVICE_TOKEN': config['token'], 'AI_TRANSPORT': 'http',
+              'AQB_SKIP_ENV_FILE': '1'}
     pi_env = dict(common, AI_SERVICE_PORT=str(args.pi_port), AI_SERVICE_HOST='127.0.0.1',
                   AI_MOCK='0' if args.live else '1', AI_MOCK_DELAY_MS='850')
     server_env = dict(common, BIND_ADDRESS='127.0.0.1', PORT=str(args.port),
@@ -70,6 +70,7 @@ def main():
             server_env[key] = os.environ[key]
     if args.platform_config:
         server_env['AI_PLATFORM_CONFIG_FILE'] = str(args.platform_config.resolve(strict=True))
+    local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     children = []
     def stop(*_):
         raise KeyboardInterrupt
@@ -82,10 +83,9 @@ def main():
             if children[0].poll() is not None:
                 sys.exit('Pi 启动失败')
             try:
-                with urllib.request.urlopen(server_env['AI_SERVICE_URL'] + '/health', timeout=.3):
-                    break
-            except urllib.error.HTTPError:
-                break
+                with local_http.open(server_env['AI_SERVICE_URL'] + '/health', timeout=.3) as response:
+                    if json.load(response).get('status') == 'ok':
+                        break
             except OSError:
                 time.sleep(.1)
         else:

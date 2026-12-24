@@ -61,7 +61,8 @@ static cJSON *parse(const char *body,size_t length,const char *first,const char 
 enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,const char *method,
                                   const char *body,size_t length,const AppConfig *cfg, sqlite3 *db) {
     SessionInfo s_info;
-    if (session_lookup(db, extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
+    const char *token=extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization"));
+    if (session_lookup(db,token,&s_info) != 0)
         return error_json(conn,401,"UNAUTHORIZED");
     SessionInfo *session=&s_info;
     if (!strcmp(url,"/api/v1/ai/quotas") || !strcmp(url,"/api/v1/donations") ||
@@ -87,12 +88,12 @@ enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,co
                 if (!key || (strcmp(key,"teacher_id") && (rules ?
                     (strcmp(key,"scope") && strcmp(key,"target_id") && strcmp(key,"calls") &&
                      strcmp(key,"tokens") && strcmp(key,"cents") && strcmp(key,"reset")) :
-                    (strcmp(key,"amount") && strcmp(key,"idempotency_key"))))) valid=0;
+                    (strcmp(key,"amount") && strcmp(key,"idempotency_key") && strcmp(key,"expires_at"))))) valid=0;
             }
             if (!valid) { cJSON_Delete(input); return error_json(conn,400,"INVALID_REQUEST"); }
         }
         const char *code=NULL;
-        int status=quota_request(db,cfg,session,url,input,&out,&code);
+        int status=quota_request(db,cfg,token,session,url,input,&out,&code);
         /* Same idempotency key returned an existing gift: no second event. */
         if (input && (rules || status!=200)) {
             const char *action=rules ?
