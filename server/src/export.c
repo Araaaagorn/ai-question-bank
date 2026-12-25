@@ -412,7 +412,7 @@ void export_buffer_free(ExportBuffer *buffer) {
 /* ── AI 解答（E1：qdata 授权公开副本，契约 §8.1）──
  *
  * 存储：qdata 命名空间，key = 题目 id 十进制串，value_name = "ai_answer"，
- * value 为 JSON 对象 {"answer":"…","publisher":"…","version":N}。与题目同 key，
+ * value 为 JSON 对象 {"answer":"…","publisher":"…","version":N,"question_version":V}。与题目同 key，
  * 题目删除（kv_delete_key 整键）时连带清理，不留孤儿。
  *
  * 读取容错：存储读取失败 → EXPORT_STORE_FAILED（不得 fail-open）；值损坏
@@ -420,33 +420,55 @@ void export_buffer_free(ExportBuffer *buffer) {
  * 该题渲染占位，不报错。渲染只读存储，不触发推理。
  */
 
-/* 前置声明：AI 解答读取（§8.1）复用下方「未找到 vs 存储错误」区分逻辑。 */
-static int export_read_value(sqlite3 *db, const char *namespace, const char *key,
-                             const char *value_name, char **out);
-
-/* 返回 0=取得（*out 为 answer 文本，调用方 free）；1=缺失或值损坏（安全默认）；
- * -1=存储读取失败（调用方映射 EXPORT_STORE_FAILED，不得 fail-open）。 */
-static int export_ai_answer(sqlite3 *db, int question_id, char **out) {
+int export_ai_answer(sqlite3 *db, int question_id, char **out, int *revision) {
     *out = NULL;
+    if (revision) *revision = 0;
     if (question_id <= 0) return 1;
     if (db == NULL) return 1; /* 无连接：按缺失占位（安全默认，不泄露内容）。 */
-    char key[32];
-    int written = snprintf(key, sizeof key, "%d", question_id);
-    if (written <= 0 || (size_t)written >= sizeof key) return -1;
-
-    char *raw = NULL;
-    int rc = export_read_value(db, "qdata", key, "ai_answer", &raw);
-    if (rc != 0) return rc; /* 1=缺失；-1=存储错误。 */
-
-    cJSON *obj = cJSON_ParseWithOpts(raw, NULL, 1);
-    free(raw);
+    /* 同一快照读取版本、归属和公开文本，避免拼接不同版本。 */
+    const char *sql =
+        "SELECT max(CASE value_name WHEN 'ai_answer' THEN value END),"
+        "max(CASE value_name WHEN 'ai_answer_revision' THEN value END),"
+        "coalesce(max(CASE value_name WHEN 'version' THEN value END),'1'),"
+        "max(CASE value_name WHEN 'teacher_id' THEN value END) "
+        "FROM qdata WHERE key_name=CAST(?1 AS TEXT) AND value_name IN "
+        "('ai_answer','ai_answer_revision','version','teacher_id')";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_bind_int(st, 1, question_id) != SQLITE_OK || sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    const char *raw = (const char *)sqlite3_column_text(st, 0);
+    const char *counter = (const char *)sqlite3_column_text(st, 1);
+    int rev = 0, owner = 0, qversion = 0;
+    int legacy = sqlite3_column_type(st, 1) == SQLITE_NULL;
+    int valid_counter = !legacy && kv_str_to_int(counter, &rev) == 0 && rev > 0;
+    int valid_question = !kv_str_to_int((const char *)sqlite3_column_text(st, 2), &qversion) &&
+                         !kv_str_to_int((const char *)sqlite3_column_text(st, 3), &owner) &&
+                         qversion > 0 && owner > 0;
+    cJSON *obj = raw ? cJSON_ParseWithOpts(raw, NULL, 1) : NULL;
+    sqlite3_finalize(st);
+    if (revision && valid_counter) *revision = rev;
     const cJSON *answer = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "answer") : NULL;
     const cJSON *publisher = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "publisher") : NULL;
     const cJSON *version = cJSON_IsObject(obj) ? cJSON_GetObjectItem(obj, "version") : NULL;
+    const cJSON *bound = cJSON_GetObjectItem(obj, "question_version");
     int valid = cJSON_IsString(answer) && answer->valuestring != NULL &&
                 answer->valuestring[0] != '\0' &&
-                cJSON_IsString(publisher) && cJSON_IsNumber(version) &&
-                version->valuedouble == (double)(long long)version->valuedouble;
+                cJSON_IsString(publisher) && publisher->valuestring[0] &&
+                cJSON_IsNumber(version) && version->valueint > 0 &&
+                version->valuedouble == version->valueint;
+    if (valid && legacy && !bound) {
+        /* v1.1 手工写入的公开副本尚无修订计数。 */
+        if (revision) *revision = version->valueint;
+    } else if (valid) {
+        char expected[32];
+        snprintf(expected, sizeof expected, "teacher:%d", owner);
+        valid = valid_counter && valid_question && rev == version->valueint &&
+                cJSON_IsNumber(bound) && bound->valuedouble == qversion &&
+                !strcmp(publisher->valuestring, expected);
+    }
     if (!valid) {
         cJSON_Delete(obj);
         return 1; /* 值损坏按缺失：不输出该题 AI 解答。 */
@@ -472,13 +494,14 @@ static int export_attach_ai_answers(sqlite3 *db, cJSON *exam) {
         cJSON *qid = cJSON_GetObjectItem(question, "question_id");
         if (!cJSON_IsNumber(qid)) continue;
         char *answer = NULL;
-        int rc = export_ai_answer(db, qid->valueint, &answer);
+        int rc = export_ai_answer(db, qid->valueint, &answer, NULL);
         if (rc < 0) return -1;
         const char *value = (rc == 0) ? answer : "（暂无已授权的 AI 解答）";
-        if (cJSON_GetObjectItem(question, "ai_answer") == NULL) {
-            (void)cJSON_AddStringToObject(question, "ai_answer", value);
-        }
+        /* 任何内联字段都不能替代已审核副本。 */
+        cJSON_DeleteItemFromObject(question, "ai_answer");
+        int added = cJSON_AddStringToObject(question, "ai_answer", value) != NULL;
         free(answer);
+        if (!added) return -1;
     }
     return 0;
 }

@@ -1,7 +1,7 @@
 /* ── Reset & Base ── */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 body {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
   background: #f0f2f5;
   color: #1f2328;
   min-height: 100vh;
@@ -25,10 +25,10 @@ body {
   position: sticky; top: 0; z-index: 100;
 }
 .navbar-inner {
-  max-width: 800px; margin: 0 auto;
-  display: flex; flex-wrap: wrap; align-items: center; min-height: 48px; gap: 8px; padding: 8px 0;
+  max-width: 1240px; margin: 0 auto;
+  display: flex; flex-wrap: wrap; align-items: center; min-height: 58px; gap: 8px; padding: 8px 0;
 }
-.navbar-brand { font-weight: 700; font-size: 17px; margin-right: auto; }
+.navbar-brand { text-decoration: none; color: #86efdc; font-weight: 750; font-size: 19px; margin-right: auto; white-space: nowrap; }
 .navbar-user { font-size: 14px; color: #d1d5db; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 10em; }
 .navbar a.btn { background: #e5e7eb; color: #1f2937; text-decoration: none; }
 .navbar a.btn:hover { background: #d1d5db; }
@@ -47,6 +47,8 @@ body {
   background: #fff; border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,0.08);
   padding: 40px 32px; width: 380px; max-width: 94vw;
 }
+.login-card { border-top: 5px solid #107e73; box-shadow: 0 14px 50px #102b4114; }
+.page-center { background: radial-gradient(ellipse at 30% 25%, #e1f5f1, transparent 65%), #eef3fa; }
 .login-card h1 { font-size: 22px; text-align: center; margin-bottom: 4px; }
 .login-subtitle {
   text-align: center; color: #6b7280; font-size: 14px; margin-bottom: 24px;
@@ -441,3 +443,41 @@ a.btn { text-decoration: none; }
 .me-muted { color: #6b7280; font-size: 12px; }
 .me-empty { color: #9ca3af; font-size: 13px; }
 .me-links { display: flex; gap: 10px; flex-wrap: wrap; }
+
+/* 教师配置与管理员运维视图 */
+.navbar-inner .btn { background: transparent; color: #e5eaf0; font-size:14px; padding:7px 10px; }
+.navbar-inner .btn:hover, .navbar-inner .btn[aria-current="page"] { background:#394d61; color:#fff; }
+.navbar-inner .navbar-user { padding-right: 10px; border-right: 1px solid #677582; }
+#page-ai-platform { max-width: 1040px; }
+#page-ai-platform .card { background:white; border:1px solid #e1e7ed; border-radius:14px; margin:14px 0; padding:22px; }
+#page-ai-platform p, #aiPlatformMessage { font-size:14px; line-height:1.75; color:#4d6175; margin:8px 0 15px; }
+#page-ai-platform #aiPlatformMessage:not(:empty) { background:#e1f3f0; color:#12685f; border-radius:8px; padding:10px 14px; }
+#page-ai-platform input, #page-ai-platform select, #page-ai-platform textarea {
+  display:block; padding:9px 12px; border:1px solid #ccd6e0; border-radius:7px;
+  margin-top:6px; font:inherit; width:100%; background:white;
+}
+#aiTeacherSettings label { font-size:14px; color:#33445a; min-width:0; }
+#aiTeacherSettings > label { display:inline-block; vertical-align:bottom; margin-right:12px; }
+#aiTeacherSettings form { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:16px;
+  margin-top:18px; border-top:1px solid #e9eef2; padding-top:18px; align-items:end; }
+#aiTeacherSettings form button { justify-self:start; }
+#page-ai-platform button:not(.btn-primary) { background:#e5edf7; color:#214e79; }
+#aiAdminPanel pre { font-size:13px; overflow:auto; background:#f4f7fb; padding:14px; border-radius:8px; margin:10px 0; }
+#aiAdminPanel table { width:100%; border-collapse:collapse; text-align:left; font-size:14px; }
+#aiAdminPanel td, #aiAdminPanel th { padding:9px; border-bottom:1px solid #e5e8ed; }
+#aiAdminPanel .card { overflow:auto; }
+#aiModerationDetail button { margin:10px 8px 0 0; }
+@media (max-width: 720px) {
+  #aiTeacherSettings form { grid-template-columns:1fr; }
+  .navbar-inner { flex-wrap:nowrap; overflow:auto; scrollbar-width:thin; }
+  .navbar-inner > * { flex-shrink:0; }
+  .navbar-inner .navbar-user { display:none; }
+}
+
+.msg-ai { white-space: pre-wrap; line-height: 1.8; }
+.msg-ai math, .question-detail math { font-size: 1.13em; }
+.msg-ai math[display="block"], .question-detail math[display="block"] { overflow-x:auto; padding:.4em 0; }
+.chat-layout { padding-bottom:124px; }
+.chat-tree-row { scroll-margin:90px 0 140px; }
+.navbar .navbar-inner a.btn { background:transparent; color:#e5eaf0; }
+.navbar .navbar-inner a.btn:hover, .navbar .navbar-inner a.btn[aria-current="page"] { background:#394d61; color:white; }

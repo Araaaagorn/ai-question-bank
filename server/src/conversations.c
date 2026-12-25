@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include "conversations.h"
+#include "account_identity.h"
+#include "quota.h"
 
 /* ── 建表 ──
  * created_at 统一用 strftime('%s','now')：仓库要求兼容 SQLite 3.35，
@@ -27,6 +29,7 @@ static const char schema[] =
     " status TEXT NOT NULL DEFAULT 'pending'"
     "   CHECK(status IN('pending','succeeded','failed','cancelled')),"
     " is_recommended INTEGER NOT NULL DEFAULT 0 CHECK(is_recommended IN(0,1)),"
+    " teaching_mode TEXT CHECK(teaching_mode IN('solve','hint','review')),"
     " created_at INTEGER NOT NULL);"
     "CREATE UNIQUE INDEX IF NOT EXISTS conv_nodes_job_role"
     " ON conversation_nodes(conversation_id,job_id,role);"
@@ -52,7 +55,15 @@ static const char schema[] =
 int conversations_init(sqlite3 *db) {
     if (db == NULL) return -1;
     sqlite3_busy_timeout(db, 5000);
-    return sqlite3_exec(db, schema, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+    if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) return -1;
+    /* 旧库只加可空字段。并发实例可能已率先完成迁移，按最终列是否存在判断。 */
+    if (sqlite3_table_column_metadata(db, NULL, "conversation_nodes", "teaching_mode",
+                                      NULL, NULL, NULL, NULL, NULL) == SQLITE_OK) return 0;
+    if (sqlite3_exec(db, "ALTER TABLE conversation_nodes ADD COLUMN teaching_mode TEXT "
+                         "CHECK(teaching_mode IN('solve','hint','review'))",
+                     NULL, NULL, NULL) == SQLITE_OK) return 0;
+    return sqlite3_table_column_metadata(db, NULL, "conversation_nodes", "teaching_mode",
+                                         NULL, NULL, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
 }
 
 /* ── 小工具 ── */
@@ -113,8 +124,8 @@ int conversation_begin(sqlite3 *db, const ConversationTurn *turn) {
     if (parent <= 0) parent = last_assistant(db, turn->conversation_id);
     sqlite3_stmt *st = NULL;
     if (prepare(db, "INSERT INTO conversation_nodes(conversation_id,owner_user_id,question_id,"
-                    "parent_id,author_user_id,role,job_id,content,status,is_recommended,created_at)"
-                    " VALUES(?1,?2,?3,?4,?2,'user',?5,?6,'pending',0,"
+                    "parent_id,author_user_id,role,job_id,content,status,is_recommended,teaching_mode,created_at)"
+                    " VALUES(?1,?2,?3,?4,?2,'user',?5,?6,'pending',0,?7,"
                     " CAST(strftime('%s','now') AS INTEGER))"
                     " ON CONFLICT(conversation_id,job_id,role) DO NOTHING", &st)) return -1;
     sqlite3_bind_text(st, 1, turn->conversation_id, -1, SQLITE_STATIC);
@@ -124,6 +135,7 @@ int conversation_begin(sqlite3 *db, const ConversationTurn *turn) {
     else sqlite3_bind_null(st, 4);
     sqlite3_bind_text(st, 5, turn->job_id, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 6, turn->message, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 7, turn->mode, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : -1;
@@ -198,12 +210,15 @@ cJSON *conversation_tree(sqlite3 *db, int user_id, const char *conversation_id, 
     if (db == NULL || conversation_id == NULL || conversation_id[0] == '\0') return NULL;
 
     sqlite3_stmt *st = NULL;
-    if (prepare(db, "SELECT owner_user_id,question_id FROM conversation_nodes"
+    if (prepare(db, "SELECT owner_user_id,question_id,teaching_mode FROM conversation_nodes"
                     " WHERE conversation_id=?1 ORDER BY id LIMIT 1", &st)) { *status = 500; return NULL; }
     sqlite3_bind_text(st, 1, conversation_id, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     int owner = rc == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0;
     int question = rc == SQLITE_ROW ? sqlite3_column_int(st, 1) : 0;
+    const char *mode = rc == SQLITE_ROW ? (const char *)sqlite3_column_text(st, 2) : NULL;
+    const char *teaching_mode = mode && !strcmp(mode, "hint") ? "hint" :
+                                mode && !strcmp(mode, "review") ? "review" : "solve";
     sqlite3_finalize(st);
     if (rc != SQLITE_ROW || owner != user_id) return NULL;  /* 404：不泄露存在性 */
 
@@ -213,6 +228,7 @@ cJSON *conversation_tree(sqlite3 *db, int user_id, const char *conversation_id, 
         *status = 500; return NULL;
     }
     if (cJSON_AddStringToObject(root, "conversation_id", conversation_id) == NULL ||
+        cJSON_AddStringToObject(root, "mode", teaching_mode) == NULL ||
         add_int64(root, "question_id", question) != 0) {
         cJSON_Delete(root); cJSON_Delete(nodes); cJSON_Delete(edges);
         *status = 500; return NULL;
@@ -492,45 +508,49 @@ cJSON *me_quota(sqlite3 *db, int user_id, const AppConfig *cfg, int *status) {
     char reset[32] = "";
     if (quota_reset_text(now, reset, sizeof(reset)) != 0) return NULL;
 
-    cJSON *root = cJSON_CreateObject(), *teachers = cJSON_CreateArray();
-    if (root == NULL || teachers == NULL) { cJSON_Delete(root); cJSON_Delete(teachers); return NULL; }
-    cJSON_AddNumberToObject(root, "limit", limit);
-    cJSON_AddStringToObject(root, "reset_at", reset);
-    cJSON_AddStringToObject(root, "timezone", "Asia/Shanghai");
-
-    sqlite3_stmt *st = NULL;
-    if (prepare(db, "SELECT c.teacher_id,c.model,COALESCE(u.used,0),"
-                    " (SELECT n.value FROM users i JOIN users n"
-                    "   ON n.key_name=i.key_name AND n.value_name='name'"
-                    "   WHERE i.value_name='id' AND i.value=CAST(c.teacher_id AS TEXT) LIMIT 1)"
-                    " FROM teacher_ai_credentials c"
-                    " LEFT JOIN teacher_ai_usage u ON u.teacher_id=c.teacher_id"
-                    "   AND u.student_id=?1 AND u.day=?2"
-                    " WHERE c.enabled=1 ORDER BY c.teacher_id", &st)) {
-        cJSON_Delete(root); cJSON_Delete(teachers); return NULL;
+    cJSON *root = cJSON_CreateObject();
+    cJSON *teachers = root ? cJSON_AddArrayToObject(root, "teachers") : NULL;
+    if (!teachers || !cJSON_AddNumberToObject(root, "limit", limit) ||
+        !cJSON_AddStringToObject(root, "reset_at", reset) ||
+        !cJSON_AddStringToObject(root, "timezone", "Asia/Shanghai")) {
+        cJSON_Delete(root);
+        return NULL;
     }
-    sqlite3_bind_int(st, 1, user_id);
-    sqlite3_bind_int64(st, 2, day);
+
+    /* 与转赠和调用共用有效身份判断。禁用、冻结、角色变更时不再列出，
+     * 恢复后按原凭证绑定和当日流水重新计算，不重置额度。 */
+    sqlite3_stmt *st = NULL;
+    if (prepare(db, "SELECT c.teacher_id,c.model,coalesce(n.value,c.owner_key)"
+                    " FROM teacher_ai_credentials c"
+                    " LEFT JOIN users n ON n.key_name=c.owner_key AND n.value_name='name'"
+                    " WHERE c.enabled=1 AND c.owner_key IN ("
+                    ACTIVE_IDENTITY_SQL("c.teacher_id", "'teacher'")
+                    ") ORDER BY c.teacher_id", &st)) {
+        cJSON_Delete(root); return NULL;
+    }
     int rc = SQLITE_ROW;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         int teacher = sqlite3_column_int(st, 0);
-        int used = sqlite3_column_int(st, 2);
-        if (used < 0) used = 0;
+        QuotaState q;
+        if (quota_personal(db, teacher, user_id, day, limit, &q)) break;
+        int used = q.used + q.donated;
         cJSON *item = cJSON_CreateObject();
-        if (item == NULL) break;
-        add_int64(item, "teacher_id", teacher);
-        cJSON_AddStringToObject(item, "name", (const char *)sqlite3_column_text(st, 3));
-        cJSON_AddStringToObject(item, "model", (const char *)sqlite3_column_text(st, 1));
-        cJSON_AddNumberToObject(item, "limit", limit);
-        cJSON_AddNumberToObject(item, "used", used);
-        cJSON_AddNumberToObject(item, "remaining", used < limit ? limit - used : 0);
-        cJSON_AddStringToObject(item, "reset_at", reset);
-        cJSON_AddNumberToObject(item, "call_count", used);
-        cJSON_AddItemToArray(teachers, item);
+        if (!item || add_int64(item, "teacher_id", teacher) ||
+            !cJSON_AddStringToObject(item, "name", (const char *)sqlite3_column_text(st, 2)) ||
+            !cJSON_AddStringToObject(item, "model", (const char *)sqlite3_column_text(st, 1)) ||
+            !cJSON_AddNumberToObject(item, "limit", q.limit) ||
+            !cJSON_AddNumberToObject(item, "donated", q.donated) ||
+            !cJSON_AddNumberToObject(item, "used", used) ||
+            !cJSON_AddNumberToObject(item, "remaining", q.remaining) ||
+            !cJSON_AddStringToObject(item, "reset_at", reset) ||
+            !cJSON_AddNumberToObject(item, "call_count", q.used) ||
+            !cJSON_AddItemToArray(teachers, item)) {
+            cJSON_Delete(item);
+            break;
+        }
     }
     sqlite3_finalize(st);
-    if (rc != SQLITE_DONE) { cJSON_Delete(root); cJSON_Delete(teachers); return NULL; }
-    cJSON_AddItemToObject(root, "teachers", teachers);
+    if (rc != SQLITE_DONE) { cJSON_Delete(root); return NULL; }
     *status = 200;
     return root;
 }

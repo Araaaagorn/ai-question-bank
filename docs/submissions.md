@@ -10,12 +10,22 @@
 - 改题固定原教师，不能通过客户端更换。对历史管理员持有的演示题，仅允许公共人工审核并保留原归属。新题不得自动分配给管理员。[教师 API](teacher-api.md) 继续使用生效题的 `teacher_id` 解析资格。
 - 教师策略仅影响向该教师提交和重提的稿件。公共稿不受某个教师个人开关影响。策略调整不会自动发布已有待审稿件。
 
+## 查重与内容复核
+
+1. 教师在「AI 参数与查重」选择投稿查重策略并保存。默认关闭。选「提醒后可确认」允许学生查看相似题后决定是否继续，选「禁止重复」则只能修改稿件。教师在「审核 → 我的投稿设置」单独控制接收投稿和是否需要手动审核。
+2. 学生在「投稿」选择目标教师，或从题库中选择「建议修改」。提交时先检查完整稿件的内容安全，再查重。修改建议会排除原题本身。页面显示可见候选的题号、题干和相似度，可在新标签页查看原题。出现提醒时，点击「确认继续投稿」才会提交当前版本。修改内容、返回编辑或确认过期后需要重新提交并查重。被禁止的重复稿件没有继续提交入口。
+3. 内容检查直接拦截时不保存本次提交。需要复核时，学生在「我的投稿」查看状态，管理员在「AI 运维与复核 → 内容安全复核」点击「查看本轮内容」，核实题号和轮次，填写意见后通过或驳回。复核通过后仍需教师在审核详情点「刷新复核状态」并人工审核，即使教师已关闭手动审核。需要修改已复核的内容时请先驳回，让学生重提并重新检查。
+4. 被驳回的学生可点「修改并重提」。修改原题时，页面加载最新版本并保留上轮建议，便于对照。提交后轮次加一，重新应用教师当前策略。未标记复核且教师允许自动通过时，直接显示入库题目链接。
+
+查重可选用[本机文本向量服务](duplicate-search.md)来识别中英文同义词和公式写法。内容安全规则和可选的远程检查服务见 [AI 平台交付说明](ai-platform-delivery.md)。本地空规则不会主动标记稿件。需要在隔离演示环境验证复核时，可在现有 `AI_PLATFORM_CONFIG_FILE` 指向的配置中，将 `safety.mode` 设为 `rules` 并向 `safety.flag_terms` 添加测试词，重启测试服务，再提交含该词的独立新题。
+
 ## HTTP 契约
 
 | 方法和路径 | 说明 |
 | --- | --- |
 | GET `/submission-teachers` | 学生读取 `teachers` 数组，每项含 id、username、display_name、allow_submission、require_review。已关闭的教师可见但不可选。 |
 | GET / PUT `/teacher/submission-policy` | 仅教师。两个布尔字段 `allow_submission`、`require_review`，默认均为 true，PUT 须同时提供。 |
+| GET / PUT `/teacher/duplicate-policy` | 仅教师。请求字段 `mode` 可为 `off`、`warn` 或 `forbid`。 |
 | POST `/submissions` | 学生提交完整题目。新题可带 target_teacher_id，省略或 null 进公共队列。改题带 target_question_id，可携带 base_question_version。201 返回 submission。 |
 | GET `/submissions` | 返回 submissions、total、page、page_size，按 id 降序。页码从 1 开始，默认 20 条，最多 100 条。可筛选 status、student_id，学生始终限定本人。 |
 | GET `/submissions/{id}` | 返回 submission。改题详情含 base_question 原题快照。跨学生、非目标教师和已撤回稿件返回 404。 |
@@ -68,6 +78,10 @@ Content-Type: application/json
 | 409 | SUBMISSION_NOT_EDITABLE / SUBMISSION_ALREADY_REVIEWED | 刷新状态和轮次，禁止盲目重试 |
 | 409 | SUBMISSION_VERSION_CONFLICT | 核对原题，驳回后基于最新版本重提 |
 | 409 | MODERATION_PENDING | 等待本轮复核。已复核的内容如需修改，须驳回重提 |
+| 409 | DUPLICATE_WARNING | 核对 `safety.candidates`，同意后在原请求补充 `duplicate_confirmation`，值为 `safety.confirmation`。凭据仅限本次内容，5 分钟有效，成功保存时消耗一次 |
+| 409 | DUPLICATE_BLOCKED / DUPLICATE_CONFIRMATION_INVALID | 前者需修改稿件，后者需重新提交并查重 |
+| 422 | CONTENT_BLOCKED | 内容未通过检查，修改后再试 |
+| 503 | MODERATION_UNAVAILABLE / DUPLICATE_UNAVAILABLE | 安全检查或查重服务不可用，不保存本次提交 |
 | 500 / 503 | SUBMISSION_STORE_FAILED / STORE_BUSY | 事务失败或写锁等待超时，刷新后重试 |
 
 ## 事务和对接边界
@@ -76,7 +90,7 @@ Content-Type: application/json
 
 - **Q1** 使用真实 qdata 和 counters，提交时保存原题快照，发布前在写锁内比对版本。后续扩展须沿用当前连接，避免嵌套开启事务。
 - **A2** 直接读取现有 users 表的 role 和 status。未合入的禁用流程由测试库注入 disabled 模拟。
-- **M4/M5** 主线尚无查重和内容检查服务。R 已提供按轮次的复核门槛。首次提交和重提时，复核方须在同一事务内为标记的稿件写入 `moderation_reviews(target_type='submission',target_id,attempt,status)`。接口不信任客户端复核结论。pending 禁止人工及自动发布，复核通过后仍需教师手审。复核驳回由 M5 同事务将稿件置为 rejected 并记录原因。回归用 SQLite 触发器模拟复核方，未调用真实模型。
+- **M4/M5** 由 `ai_submission_check` 检查完整稿件。查重提醒只保存一次性确认凭据，未创建投稿。首次提交和重提均由 `ai_submission_mark` 在同一事务为被标记的稿件写入 `moderation_reviews(target_type='submission',target_id,attempt,status)`。接口不信任客户端复核结论。pending 禁止人工及自动发布。复核驳回会在同一事务将稿件置为 rejected 并记录原因。
 - **A3/C5** 业务审核结果写入 `submission_events`，每份稿件每轮至多一条。下游提交后按递增 id 消费，按 submission_id、attempt 幂等处理。当前提供可持久读取的事件，审计归档及通知投递由对应模块接入。
 
 ## 兼容、升级与回退
@@ -95,6 +109,7 @@ Content-Type: application/json
 make build
 make lint
 make test
+node web/tests/test-question-review.cjs
 python3 -EB server/tests/questions/check_submissions.py
 python3 -EB scripts/bench_submissions.py --concurrency 64 --requests 5000
 ```

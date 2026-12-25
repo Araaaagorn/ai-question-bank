@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 # 强制直连 localhost，绕过系统代理对 127.0.0.1 的重定向
@@ -91,7 +92,7 @@ if mode == "list":
         check_question(question)
     status, body, _ = request("/api/v1/questions?page=1&search=ignored", student_token)
     assert status == 200 and body["questions"] == admin_questions
-    print("PASS: admin/student 全量列表、字段结构、中文、题型与无分页行为")
+    print("PASS: admin/student 全量列表、字段结构、中文、题型与旧契约兼容")
 elif mode == "detail":
     token = login("student")
     questions = list_questions(token)
@@ -569,7 +570,7 @@ B. 3×10^6 m/s
             {"text": five},                                     # 缺 format
             {"format": "markdown"},                             # 缺 text
             {"format": "word", "text": five},                   # format 不支持
-            {"format": "latex", "text": five},                  # latex 为后续迭代
+            {"format": "latex", "text": five},                  # 缺少 question 环境
             {"format": "markdown", "text": ""},                 # 空 text
             {"format": "markdown", "text": "  \n \n\t "},       # 全空白，解析为零题
             {"format": "markdown", "text": five, "extra": 1},   # 未允许字段
@@ -587,5 +588,70 @@ B. 3×10^6 m/s
     assert len(list_questions(teacher)) == len(baseline)
     print("PASS: dry_run 不写库；标题/空行分题；标记与选项解析；部分失败隔离；"
           "权限 401/403/405；请求级 400；用例自清理")
+elif mode == "filters":
+    teacher, student = login("teacher"), login("student")
+    baseline = list_questions(teacher)
+    created = []
+    path = "/api/v1/questions"
+    text = r"""\documentclass{article}
+\begin{question}
+求 $2^3$。
+
+答案：8
+解析：标记-Q2
+标签：新题，测试
+知识点：指数，基础
+难度：2
+\end{question}
+\begin{question}
+标记-Q2 求 $3^2$。
+答案：9
+标签：新题
+知识点：指数
+难度：3
+\end{question}"""
+
+    def search(expected=200, **params):
+        status, body, _ = request(path + "?" + urlencode(params), student)
+        assert status == expected, (status, body, params)
+        return body
+
+    try:
+        payload = {"format": "latex", "text": text, "dry_run": True}
+        status, body, _ = request(path + "/import", teacher, "POST", payload)
+        assert status == 200 and body["imported"] == 2, body
+        assert body["results"][0]["question"]["tags"] == ["新题", "测试"]
+        assert list_questions(teacher) == baseline
+        for invalid in [text[:-16], text + "\n\\end{question}", "\\begin{question}\n" + text]:
+            status, _, _ = request(path + "/import", teacher, "POST", {**payload, "text": invalid})
+            assert status == 400
+        status, body, _ = request(path + "/import", teacher, "POST", {**payload, "dry_run": False})
+        assert status == 201 and body["imported"] == 2, body
+        created.extend(r["question_id"] for r in body["results"])
+        result = search(keyword="标记-Q2", page_size=1, sort="-id")
+        assert result["total"] == 2 and result["questions"][0]["id"] == created[1], result
+        result = search(keyword="标记-Q2", type="short_answer", knowledge_point="基础,指数",
+                        tags="测试,新题", difficulty=2, page_size=500)
+        assert result["total"] == 1 and result["page_size"] == 100 and result["page"] == 1
+        assert result["questions"][0]["id"] == created[0]
+        assert not search(tags="新", keyword="标记-Q2")["questions"]
+        assert not search(page=2147483647, page_size=100)["questions"]
+        search(403, status="pending", keyword="标记-Q2")
+        for invalid in ({"page": 0}, {"page_size": "-1"}, {"page": "a"}, {"sort": "x"},
+                        {"type": "x"}, {"difficulty": 6}, {"difficulty": 0}):
+            search(400, **invalid)
+        target = path + "/" + str(created[0])
+        for invalid in ({"difficulty": 2.5}, {"tags": [1]}, {"tags": [""]}):
+            assert request(target, teacher, "PUT", invalid)[0] == 400
+        status, body, _ = request(target, teacher, "PUT", {"content": "新题干"})
+        assert status == 200 and body["question"]["difficulty"] == 2
+        status, body, _ = request(target, teacher, "PUT", {"difficulty": None, "tags": []})
+        assert status == 200 and not body["question"]["tags"] and body["question"]["difficulty"] is None
+        assert search(keyword="标记-Q2", tags="新题")["total"] == 1
+    finally:
+        for qid in created:
+            assert request(path + "/" + str(qid), teacher, "DELETE")[0] == 200
+    assert list_questions(teacher) == baseline
+    print("PASS: LaTeX 配对、标签、难度、权限与筛选分页")
 else:
     raise ValueError(mode)

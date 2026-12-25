@@ -9,6 +9,7 @@
 #include "questions.h"
 #include "question_import.h"
 #include "exams.h"
+#include "export.h"
 #include "ids.h"
 #include "kv_store.h"
 #include "ai_platform.h"
@@ -262,16 +263,49 @@ static int respond(Request *r, int id) {
     return attach(r->out, "submission", row) ? 200 : 500;
 }
 
+/* 只在 /questions 显式请求筛选、排序或分页时扩展旧响应。 */
+static int question_page_info(Request *r, const QuestionFilter *f) {
+    if (!f) return 200;
+    return cJSON_AddNumberToObject(r->out, "total", (double)f->total) &&
+           cJSON_AddNumberToObject(r->out, "page", f->page) &&
+           cJSON_AddNumberToObject(r->out, "page_size", f->size) ? 200 : 500;
+}
+
 static int listing(Request *r) {
     const char *state = query(r, "status");
-    if (r->legacy && (!state || !strcmp(state, "active")))
-        return question_list(r->db, cJSON_AddArrayToObject(r->out, "questions"));
-    if (r->legacy && role(r, "student")) return forbidden(r);
+    QuestionFilter settings = {0}, *filter_page = NULL;
+    if (r->legacy) {
+        int active = !state || !strcmp(state, "active");
+        if (!active && role(r, "student")) return forbidden(r);
+        const char *sort = query(r, "sort");
+        settings.type = query(r, "type");
+        settings.keyword = query(r, "keyword");
+        settings.knowledge = query(r, "knowledge_point");
+        settings.tags = query(r, "tags");
+        settings.difficulty = param(r, "difficulty", 0);
+        settings.teacher_id = role(r, "teacher") ? r->user->user_id : 0;
+        settings.page = param(r, "page", 1);
+        settings.size = param(r, "page_size", 20);
+        if (settings.page < 1 || settings.size < 1 ||
+            settings.difficulty < 0 || settings.difficulty > 5 ||
+            (sort && strcmp(sort, "id") && strcmp(sort, "-id")) ||
+            (settings.type && strcmp(settings.type, "single_choice") &&
+             strcmp(settings.type, "short_answer"))) return invalid(r);
+        settings.descending = sort && !strcmp(sort, "-id");
+        if (settings.size > 100) settings.size = 100;
+        if (sort || settings.type || settings.keyword || settings.knowledge || settings.tags ||
+            settings.difficulty || query(r, "page") || query(r, "page_size")) filter_page = &settings;
+        if (active) {
+            cJSON *array = cJSON_AddArrayToObject(r->out, "questions");
+            int status = question_list_filtered(r->db, array, filter_page);
+            return status == 200 ? question_page_info(r, filter_page) : status;
+        }
+    }
     if (state && strcmp(state, "pending") && strcmp(state, "rejected") &&
         (r->legacy || strcmp(state, "approved"))) return invalid(r);
     int page = param(r, "page", 1), size = param(r, "page_size", 20);
     int student = param(r, "student_id", 0);
-    if (page < 1 || size < 1 || size > 100 || student < 0) return invalid(r);
+    if (page < 1 || size < 1 || (!r->legacy && size > 100) || student < 0) return invalid(r);
     if (role(r, "student")) student = r->user->user_id;
 
     /* 仅拼接固定 SQL 片段，过滤值一律绑定。count 与列表在同一只读快照。 */
@@ -285,7 +319,8 @@ static int listing(Request *r) {
     for (int count = !r->legacy; count >= 0; --count) {
         char sql[1536];
         snprintf(sql, sizeof(sql), "SELECT %s%s%s", count ? "count(*)" : SUB_FIELDS, filter,
-            count ? "" : r->legacy ? " ORDER BY s.legacy_question_id" : " ORDER BY s.id DESC LIMIT ?4 OFFSET ?5");
+            count ? "" : !r->legacy ? " ORDER BY s.id DESC LIMIT ?4 OFFSET ?5" :
+            settings.descending ? " ORDER BY s.legacy_question_id DESC" : " ORDER BY s.legacy_question_id");
         sqlite3_stmt *st = NULL;
         if (!prepare(r, &st, sql)) return 500;
         if (state) sqlite3_bind_text(st, 1, state, -1, SQLITE_STATIC);
@@ -311,13 +346,17 @@ static int listing(Request *r) {
                 cJSON *q = as_question(row);
                 cJSON_Delete(row);
                 row = q;
+                if (row && !question_in_page(filter_page, row)) {
+                    cJSON_Delete(row);
+                    continue;
+                }
             }
             if (!attach(arr, NULL, row)) break;
         }
         sqlite3_finalize(st);
         if (rc != SQLITE_DONE) return 500;
     }
-    return 200;
+    return question_page_info(r, filter_page);
 }
 
 /* 每次投稿均重读原题。已有管理员归属的种子题只走公共手审，绝不转移归属。 */
@@ -342,14 +381,16 @@ static int destination(Request *r, const cJSON *old, Destination *dst) {
     dst->target = target;
     dst->policy = (Policy){1, 1, 0};
     if (target) {
-        int owner = 0;
-        int status = question_read(r->db, target, &dst->base, &dst->version, &owner);
+        int owner = 0, shared = 0;
+        int status = question_read_access(r->db, target, &dst->base, &dst->version, &owner, &shared);
         if (status == 404) return fail(r, 404, "QUESTION_NOT_FOUND", "原题不存在");
         if (status != 200) return status;
         if (expected && expected != dst->version) return stale(r);
         if (teacher && owner != teacher) return invalid(r);
         status = policy_for(r, owner, 1, &dst->policy);
         if (status != 200) return status;
+        if (dst->policy.admin && !shared)
+            return fail(r, 403, "SUBMISSION_CLOSED", "管理员维护的非演示题暂不接受修改建议");
         dst->teacher = dst->policy.admin ? 0 : owner;
         if (!cJSON_AddNumberToObject(dst->base, "version", dst->version)) return 500;
     } else {
@@ -403,8 +444,8 @@ static int publish(Request *r, const cJSON *row, const cJSON *fields, int review
     int teacher = number(row, "target_teacher_id");
     if (target) {
         cJSON *base = NULL;
-        int current = 0, original = 0;
-        int status = question_read(r->db, target, &base, &current, &original);
+        int current = 0, original = 0, shared = 0;
+        int status = question_read_access(r->db, target, &base, &current, &original, &shared);
         cJSON_Delete(base);
         if (status == 404) return fail(r, 404, "QUESTION_NOT_FOUND", "原题不存在");
         if (status != 200) return status;
@@ -413,6 +454,7 @@ static int publish(Request *r, const cJSON *row, const cJSON *fields, int review
         Policy p;
         status = policy_for(r, original, 1, &p);
         if (status != 200) return status;
+        if (p.admin && !shared) return forbidden(r);
         if ((p.admin ? 0 : original) != teacher || (!reviewer && p.admin)) return stale(r);
         *qid = target;
         return question_write(r->db, target, fields, current + 1, 0, 0, 0);
@@ -623,8 +665,8 @@ static int direct_write(Request *r, int id, const cJSON *base, int version) {
 
 static int active_question(Request *r, int id, const char *method, int is_review) {
     cJSON *q = NULL;
-    int version = 0;
-    int status = question_read(r->db, id, &q, &version, NULL);
+    int version = 0, owner = 0, shared = 0;
+    int status = question_read_access(r->db, id, &q, &version, &owner, &shared);
     if (status != 200) return status;
     if (is_review) status = conflict(r);
     else if (!strcmp(method, "GET")) {
@@ -634,6 +676,9 @@ static int active_question(Request *r, int id, const char *method, int is_review
             return 500;
         }
         return attach(r->out, "question", q) ? 200 : 500;
+    } else if (!role(r, "admin") && (!role(r, "teacher") ||
+               (owner != r->user->user_id && !shared))) {
+        status = forbidden(r);
     } else if (!strcmp(method, "PUT")) {
         status = direct_write(r, id, q, version);
     } else {
@@ -723,6 +768,65 @@ static int import_questions(Request *r) {
     return dry_run ? 200 : 201;
 }
 
+/* 导出用独立的教师审核稿。写入方没有读取会话或模型工单的能力。
+ * 公开副本与修订计数在同一写事务中更新，撤销保留计数以防旧页面重放。 */
+static int save_ai_answer(Request *r, int id, int version, int revision, const char *answer) {
+    char key[32], counter[32], publisher[32];
+    snprintf(key, sizeof key, "%d", id);
+    snprintf(counter, sizeof counter, "%d", revision);
+    if (kv_set(r->db, "qdata", key, "ai_answer_revision", counter)) return 500;
+    if (!answer) return kv_delete(r->db, "qdata", key, "ai_answer") ? 500 : 200;
+
+    snprintf(publisher, sizeof publisher, "teacher:%d", r->user->user_id);
+    cJSON *obj = cJSON_CreateObject();
+    int ok = obj && cJSON_AddStringToObject(obj, "answer", answer) &&
+             cJSON_AddStringToObject(obj, "publisher", publisher) &&
+             cJSON_AddNumberToObject(obj, "version", revision) &&
+             cJSON_AddNumberToObject(obj, "question_version", version);
+    char *json = ok ? cJSON_PrintUnformatted(obj) : NULL;
+    cJSON_Delete(obj);
+    ok = json && !kv_set(r->db, "qdata", key, "ai_answer", json);
+    cJSON_free(json);
+    return ok ? 200 : 500;
+}
+
+static int ai_answer_route(Request *r, int id, int put, int del) {
+    if (!role(r, "teacher")) return forbidden(r);
+    cJSON *q = NULL;
+    int version = 0, owner = 0, revision = 0;
+    int status = question_read(r->db, id, &q, &version, &owner);
+    cJSON_Delete(q);
+    if (status != 200) return status == 404 ? missing(r) : status;
+    if (owner != r->user->user_id) return forbidden(r);
+
+    char *current = NULL;
+    if (export_ai_answer(r->db, id, &current, &revision) < 0) return 500;
+    const char *answer = current;
+    if (put || del) {
+        free(current);
+        answer = put ? text(r->body, "answer") : NULL;
+        int expected = del ? param(r, "question_version", 0) : number(r->body, "question_version");
+        int previous = del ? param(r, "revision", -1) : number(r->body, "revision");
+        const cJSON *rev = item(r->body, "revision");
+        /* 四项必填且只能出现一次，禁止传发布人、会话 ID 等额外字段。 */
+        if (put && (cJSON_GetArraySize(r->body) != 4 || !cJSON_IsTrue(item(r->body, "confirm")) ||
+                    !cJSON_IsNumber(rev) || !answer || !answer[strspn(answer, " \r\n\t")] ||
+                    strlen(answer) > 32768)) return invalid(r);
+        if (put && rev->valuedouble == 0) previous = 0;
+        if (expected < 1 || previous < 0) return invalid(r);
+        if (expected != version || previous != revision || revision == INT_MAX)
+            return fail(r, 409, "AI_ANSWER_CONFLICT", "原题或授权已更新，请刷新后重新核对");
+        status = save_ai_answer(r, id, version, ++revision, answer);
+        if (status != 200) return status;
+    }
+    int ok = cJSON_AddNumberToObject(r->out, "question_version", version) &&
+             cJSON_AddNumberToObject(r->out, "revision", revision) &&
+             cJSON_AddBoolToObject(r->out, "published", answer != NULL) &&
+             cJSON_AddStringToObject(r->out, "answer", answer ? answer : "");
+    if (!put && !del) free(current);
+    return ok ? 200 : 500;
+}
+
 static int dispatch(Request *r, const char *url, const char *method) {
     int get = !strcmp(method, "GET"), post = !strcmp(method, "POST");
     int put = !strcmp(method, "PUT"), del = !strcmp(method, "DELETE");
@@ -743,6 +847,8 @@ static int dispatch(Request *r, const char *url, const char *method) {
     int is_review = end && !strcmp(end, "/review");
     if (post && is_review && !role(r, "teacher")) return forbidden(r);
     int id = positive(p, end ? (size_t)(end - p) : strlen(p));
+    if (r->legacy && id > 0 && end && !strcmp(end, "/ai-answer"))
+        return get || put || del ? ai_answer_route(r, id, put, del) : 405;
     if (id < 1 || (end && !is_review)) return missing(r);
     if (post != is_review || !(get || post || put || del)) return 405;
     if (r->legacy) {

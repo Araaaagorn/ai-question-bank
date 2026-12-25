@@ -2165,6 +2165,8 @@ static enum MHD_Result dispatch_audited(RouteHandler handler, struct MHD_Connect
                 snprintf(event.target, sizeof(event.target), "%lld", id);
         }
         if (question && str_ends_with(suffix, "/review")) event.action = "review";
+        else if (question && str_ends_with(suffix, "/ai-answer"))
+            event.action = !strcmp(method, "DELETE") ? "revoke_ai_answer" : "publish_ai_answer";
         else if (exports && str_ends_with(suffix, "/retry")) event.action = "retry";
         else if (!question && !exports && strstr(suffix, "/questions"))
             event.action = !strcmp(method, "POST") ? "append_question" :
@@ -2194,7 +2196,9 @@ enum MHD_Result route_dispatch(struct MHD_Connection *conn, const char *url,
         !strcmp(url,"/api/v1/teacher/ai-config") || !strcmp(url,"/api/v1/teacher/duplicate-policy") ||
         (!strncmp(url,"/api/v1/questions/",18) && strstr(url,"/ai-config")))
         return ai_platform_route(conn,url,method,body,body_len,cfg,db);
-    if (!strcmp(url,"/api/v1/teacher/ai-api") || !strcmp(url,"/api/v1/teacher/ai-usage") ||
+    if (!strcmp(url,"/api/v1/ai/quotas") || !strcmp(url,"/api/v1/donations") ||
+        !strcmp(url,"/api/v1/teacher/donation-usage") ||
+        !strcmp(url,"/api/v1/teacher/ai-api") || !strcmp(url,"/api/v1/teacher/ai-usage") ||
         (!strcmp(url,"/api/v1/ai/access") && cfg->ai_routing_mode && !strcmp(cfg->ai_routing_mode,"teacher")))
         return teacher_api_route(conn,url,method,body,body_len,cfg,db);
     /* GET /api/v1/health */

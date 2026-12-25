@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "accounts.h"
 #include "conversations.h"
 #include "audit.h"
@@ -13,14 +14,20 @@
 
 /* 用户白名单投影。按用户名走 KV 主键，按 ID 走 users_id 部分索引。
  * 不把 password_hash 放进列表、响应或审计对象。 */
+#define VALID_DEADLINE "f.value=CAST(CAST(f.value AS INTEGER) AS TEXT) " \
+                       "AND CAST(f.value AS INTEGER) BETWEEN 1 AND 253402300799 "
 #define USER_COLUMNS "CAST(i.value AS INTEGER),i.key_name,coalesce(n.value,i.key_name)," \
-                     "r.value,coalesce(s.value,'active'),coalesce(t.value,0) "
+                     "r.value,coalesce(s.value,'active'),coalesce(t.value,0)," \
+                     "CASE WHEN s.value='disabled' AND " VALID_DEADLINE "THEN f.value END "
 #define USER_ROWS " FROM users i " \
     "JOIN users r ON r.key_name=i.key_name AND r.value_name='role' " \
     "LEFT JOIN users n ON n.key_name=i.key_name AND n.value_name='name' " \
     "LEFT JOIN users s ON s.key_name=i.key_name AND s.value_name='status' " \
     "LEFT JOIN users t ON t.key_name=i.key_name AND t.value_name='created_at' " \
+    "LEFT JOIN users f ON f.key_name=i.key_name AND f.value_name='freeze_until' " \
     "WHERE i.value_name='id' "
+
+static int thaw_expired(sqlite3 *db, const char *username, int id);
 
 static const char *field(const cJSON *obj, const char *key) {
     return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, key));
@@ -38,7 +45,9 @@ static cJSON *read_user(sqlite3_stmt *s) {
         !cJSON_AddStringToObject(u, "name", (const char *)sqlite3_column_text(s, 2)) ||
         !cJSON_AddStringToObject(u, "role", (const char *)sqlite3_column_text(s, 3)) ||
         !cJSON_AddStringToObject(u, "status", (const char *)sqlite3_column_text(s, 4)) ||
-        !cJSON_AddNumberToObject(u, "created_at", (double)sqlite3_column_int64(s, 5))) {
+        !cJSON_AddNumberToObject(u, "created_at", (double)sqlite3_column_int64(s, 5)) ||
+        (sqlite3_column_type(s, 6) != SQLITE_NULL &&
+         !cJSON_AddNumberToObject(u, "frozen_until", (double)sqlite3_column_int64(s, 6)))) {
         cJSON_Delete(u);
         return NULL;
     }
@@ -66,6 +75,7 @@ static int lookup(sqlite3 *db, const char *username, int id, cJSON **out) {
 }
 
 int account_get(sqlite3 *db, int id, cJSON *response) {
+    if (sqlite3_get_autocommit(db) && thaw_expired(db, NULL, id)) return 500;
     cJSON *u = NULL;
     int status = lookup(db, NULL, id, &u);
     if (status == 200 && !cJSON_AddItemToObject(response, "user", u)) {
@@ -73,6 +83,26 @@ int account_get(sqlite3 *db, int id, cJSON *response) {
         return 500;
     }
     return status;
+}
+
+/* 本人接口专有投影。一次查询保持昵称与资料来自同一快照，兼容尚未填写的旧账号。 */
+int account_profile(sqlite3 *db, int id, cJSON *response) {
+    const char *sql = "SELECT " USER_COLUMNS
+        ",coalesce((SELECT value FROM users WHERE key_name=i.key_name AND value_name='avatar'),'books')"
+        ",coalesce((SELECT value FROM users WHERE key_name=i.key_name AND value_name='subject'),'')"
+        ",coalesce((SELECT value FROM users WHERE key_name=i.key_name AND value_name='bio'),'')"
+        USER_ROWS "AND i.value=CAST(?1 AS TEXT)";
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK) return 500;
+    int step = sqlite3_bind_int(s, 1, id) == SQLITE_OK ? sqlite3_step(s) : SQLITE_ERROR;
+    cJSON *user = step == SQLITE_ROW ? read_user(s) : NULL;
+    int ok = user && cJSON_AddStringToObject(user, "avatar", (const char *)sqlite3_column_text(s, 7)) &&
+             cJSON_AddStringToObject(user, "subject", (const char *)sqlite3_column_text(s, 8)) &&
+             cJSON_AddStringToObject(user, "bio", (const char *)sqlite3_column_text(s, 9)) &&
+             sqlite3_step(s) == SQLITE_DONE && cJSON_AddItemToObject(response, "user", user);
+    sqlite3_finalize(s);
+    if (!ok) cJSON_Delete(user);
+    return ok ? 200 : step == SQLITE_DONE ? 404 : 500;
 }
 
 static int exec(sqlite3 *db, const char *sql) {
@@ -93,6 +123,7 @@ static int finish(sqlite3 *db, int status) {
                 "AND (?3 IS NULL OR instr(i.key_name,?3)>0 OR instr(n.value,?3)>0) "
 int account_list(sqlite3 *db, const char *role, const char *status, const char *keyword,
                  int page, int page_size, cJSON *response) {
+    if (thaw_expired(db, NULL, 0)) return 500;
     static const char *queries[] = {
         "SELECT count(*)" USER_ROWS FILTERS,
         "SELECT " USER_COLUMNS USER_ROWS FILTERS "ORDER BY CAST(i.value AS INTEGER) DESC LIMIT ?4 OFFSET ?5"
@@ -138,6 +169,50 @@ static int record(sqlite3 *db, int actor, const char *module, const char *action
     return audit_record(db, actor, module, action, id > 0 ? target : NULL, status);
 }
 
+/* 登录、详情只检查目标账号，列表按用户名顺序处理到期项。无到期项时不加写锁。
+ * 取得写锁后重查，避免另一实例已改为永久禁用时误解冻。缺失或损坏的期限不自动恢复。 */
+#define EXPIRED "SELECT f.key_name,CAST(i.value AS INTEGER) FROM users f " \
+    "JOIN users i ON i.key_name=f.key_name AND i.value_name='id' " \
+    "JOIN users s ON s.key_name=f.key_name AND s.value_name='status' AND s.value='disabled' " \
+    "WHERE f.value_name='freeze_until' AND " VALID_DEADLINE \
+    "AND CAST(f.value AS INTEGER)<=CAST(strftime('%s','now') AS INTEGER) "
+static int thaw_expired(sqlite3 *db, const char *username, int id) {
+    const char *sql = username ? EXPIRED "AND f.key_name=?1" :
+                      id ? EXPIRED "AND i.value=CAST(?1 AS TEXT)" :
+                      EXPIRED "AND f.key_name>?1 ORDER BY f.key_name LIMIT 1";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
+    int rc = id ? sqlite3_bind_int(stmt, 1, id)
+                : sqlite3_bind_text(stmt, 1, username ? username : "", -1, SQLITE_STATIC);
+    int step = rc == SQLITE_OK ? sqlite3_step(stmt) : SQLITE_ERROR;
+    int own = step == SQLITE_ROW && sqlite3_get_autocommit(db);
+    if (own) {
+        sqlite3_reset(stmt);
+        if (!exec(db, "BEGIN IMMEDIATE")) { sqlite3_finalize(stmt); return -1; }
+        step = sqlite3_step(stmt);
+    }
+    while (step == SQLITE_ROW) {
+        int target = sqlite3_column_int(stmt, 1);
+        const char *key = (const char *)sqlite3_column_text(stmt, 0);
+        char *name = key ? strdup(key) : NULL;
+        sqlite3_reset(stmt);
+        if (!name || target <= 0 || kv_delete(db, "users", name, "freeze_until") ||
+            kv_set(db, "users", name, "status", "active") ||
+            record(db, 0, "users", "auto_unfreeze", target, 200)) {
+            free(name);
+            step = SQLITE_ERROR;
+            break;
+        }
+        if (username || id) { free(name); step = SQLITE_DONE; break; }
+        rc = sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+        free(name);
+        step = rc == SQLITE_OK ? sqlite3_step(stmt) : SQLITE_ERROR;
+    }
+    sqlite3_finalize(stmt);
+    if (own) return finish(db, step == SQLITE_DONE ? 200 : 500) == 200 ? 0 : -1;
+    return step == SQLITE_DONE ? 0 : -1;
+}
+
 static int issue_token(sqlite3 *db, cJSON *user, cJSON *response) {
     char token[SESSION_TOKEN_LEN + 1];
     return session_create(db, user_id(user), field(user, "role"), field(user, "name"),
@@ -172,6 +247,7 @@ static int migrate(sqlite3 *db, const char *username, const char *before, const 
 }
 
 int account_login(sqlite3 *db, const char *username, const char *password, cJSON *response) {
+    if (thaw_expired(db, username, 0)) return 500;
     int status = 500, id = 0;
     /* 两个实例同时升级同一旧摘要时，后提交者重新验证一次新摘要。 */
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -266,7 +342,7 @@ static int check_old(sqlite3 *db, int id, const char *old_password, char **befor
 
 /* 密码更新、禁用、改角色与全部会话撤销一起提交。修改显示名只同步快照。 */
 static int apply_change(sqlite3 *db, const cJSON *user, AccountChange change,
-                        const char *value, const char *before, cJSON *response) {
+                        const char *value, const char *before, const cJSON *profile, cJSON *response) {
     const char *username = field(user, "username");
     int id = user_id(user);
     if (change == ACCOUNT_PASSWORD || change == ACCOUNT_RESET) {
@@ -280,6 +356,17 @@ static int apply_change(sqlite3 *db, const cJSON *user, AccountChange change,
             !cJSON_AddStringToObject(response, "status", "ok")) return 500;
         return 200;
     }
+    if (change == ACCOUNT_FREEZE) {
+        if (strcmp(field(user, "status"), "active")) return 409;
+        time_t now = time(NULL);
+        if (now <= 0) return 500;
+        char deadline[32];
+        snprintf(deadline, sizeof deadline, "%lld", (long long)now + 86400);
+        if (kv_set(db, "users", username, "freeze_until", deadline)) return 500;
+    } else if (change == ACCOUNT_STATUS && kv_delete(db, "users", username, "freeze_until")) {
+        /* 手动恢复及改为永久禁用均须清除旧期限，即使 status 仍是 disabled。 */
+        return 500;
+    }
     const char *key = change == ACCOUNT_NAME ? "name" : change == ACCOUNT_ROLE ? "role" : "status";
     if (strcmp(field(user, key), value)) {
         if (kv_set(db, "users", username, key, value)) return 500;
@@ -287,12 +374,21 @@ static int apply_change(sqlite3 *db, const cJSON *user, AccountChange change,
                                         : session_store_revoke_user(db, id);
         if (rc < 0) return 500;
     }
+    if (change == ACCOUNT_NAME) {
+        /* 仅写入白名单字段。旧客户端只传 name 时保留已存资料。 */
+        const char *keys[] = { "avatar", "subject", "bio" };
+        for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+            const char *text = field(profile, keys[i]);
+            if (text && kv_set(db, "users", username, keys[i], text)) return 500;
+        }
+        return account_profile(db, id, response);
+    }
     return account_get(db, id, response);
 }
 
 int account_edit(sqlite3 *db, const char *token, int id, AccountChange change,
-                 const char *value, const char *old_password, cJSON *response) {
-    static const char *actions[] = {"profile", "role", "status", "change_password", "reset_password"};
+                 const char *value, const char *old_password, const cJSON *profile, cJSON *response) {
+    static const char *actions[] = {"profile", "role", "status", "change_password", "reset_password", "freeze_24h"};
     char encoded[PASSWORD_HASH_CAP], *before = NULL;
     int status = 500;
     if (change == ACCOUNT_PASSWORD) {
@@ -315,10 +411,11 @@ int account_edit(sqlite3 *db, const char *token, int id, AccountChange change,
     else if (self ? actor.user_id != id : strcmp(actor.role, "admin")) status = 403;
     else if (actor.user_id == id &&
              ((change == ACCOUNT_ROLE && strcmp(value, "admin")) ||
-              (change == ACCOUNT_STATUS && strcmp(value, "active")))) status = 409;
+              (change == ACCOUNT_STATUS && strcmp(value, "active")) || change == ACCOUNT_FREEZE)) status = 409;
+    else if (!self && thaw_expired(db, NULL, id)) status = 500;
     else {
         status = lookup(db, NULL, id, &user);
-        if (status == 200) status = apply_change(db, user, change, value, before, response);
+        if (status == 200) status = apply_change(db, user, change, value, before, profile, response);
         if (status == 200 && record(db, actor.user_id, "users", actions[change], id, 200)) status = 500;
     }
     free(before);

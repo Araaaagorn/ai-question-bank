@@ -3,6 +3,7 @@ const AccountsPage = (() => {
   const $ = (id) => document.getElementById(id);
   const titles = { '#profile': '个人中心', '#admin-users': '用户管理', '#audit-logs': '审计日志' };
   const roles = { student: '学生', teacher: '教师', admin: '管理员' };
+  const avatars = new Map([['books', '📚'], ['seedling', '🌱'], ['rocket', '🚀'], ['star', '🌟'], ['owl', '🦉']]);
   const pageSize = 20;
   let view = null;
 
@@ -21,6 +22,7 @@ const AccountsPage = (() => {
   function clear() {
     view.allowed = false;
     view.target = null;
+    view.profile = null;
     view.filters = {};
     $('userDialog').close();
     $('createUserPanel').open = false;
@@ -28,7 +30,7 @@ const AccountsPage = (() => {
     $('page-accounts').querySelectorAll('button, input, select').forEach((el) => { el.disabled = false; });
     ['profilePanel', 'usersPanel', 'auditFilter', 'accountResults', 'accountError', 'accountLoading']
       .forEach((id) => $(id).classList.add('hidden'));
-    ['accountTable', 'accountTotal', 'profileSummary', 'userSummary', 'nameMsg',
+    ['accountTable', 'accountTotal', 'profileSummary', 'profileAvatarPreview', 'userSummary', 'nameMsg',
       'passwordMsg', 'createMsg', 'detailMsg', 'accountErrorText'].forEach((id) => { $(id).textContent = ''; });
   }
 
@@ -76,7 +78,7 @@ const AccountsPage = (() => {
       return error('无权执行此操作', false);
     }
     else if (err.status === 404) text = '用户不存在，请重新查询';
-    else if (err.status === 409) text = id === 'createMsg' ? '账号已存在' : '不能禁用自己或修改自己的角色';
+    else if (err.status === 409) text = id === 'createMsg' ? '账号已存在' : '账号状态已变更或无法对自己执行此操作，请重新查看详情';
     else if (err.networkError) text = '网络连接失败，请检查连接后重试';
     else if (err.status >= 500) text = '服务器处理失败，请稍后重试';
     if (id) message(id, text, true);
@@ -88,6 +90,7 @@ const AccountsPage = (() => {
   }
 
   function status(user) {
+    if (user.status === 'disabled' && user.frozen_until) return '临时冻结至 ' + formatTime(user.frozen_until);
     return user.status === 'active' ? '已启用' : '已禁用';
   }
 
@@ -95,11 +98,22 @@ const AccountsPage = (() => {
     return [user.username, 'ID ' + user.id, roles[user.role], status(user), '创建时间 ' + formatTime(user.created_at)].join(' · ');
   }
 
+  function previewAvatar() {
+    $('profileAvatarPreview').textContent = avatars.get($('profileAvatar').value) || avatars.get('books');
+  }
+
   function profile(user) {
-    API.setAuth(view.token, user);
+    /* 附加资料仅在本次页面内存使用，不进入 localStorage 或其他账号页面。 */
+    const { avatar, subject, bio, ...account } = user;
+    API.setAuth(view.token, account);
     $('userInfo').textContent = user.name || user.username;
     $('profileSummary').textContent = summary(user);
     $('profileName').value = user.name;
+    view.profile = { avatar: avatars.has(avatar) ? avatar : 'books', subject: subject || '', bio: bio || '' };
+    $('profileAvatar').value = view.profile.avatar;
+    $('profileSubject').value = view.profile.subject;
+    $('profileBio').value = view.profile.bio;
+    previewAvatar();
     $('profilePanel').classList.remove('hidden');
   }
 
@@ -224,10 +238,16 @@ const AccountsPage = (() => {
     return save('nameMsg', async (v) => {
       const name = $('profileName').value.trim();
       checkName(name);
-      const { user } = await API.updateProfile(name);
+      const values = { avatar: $('profileAvatar').value, subject: $('profileSubject').value.trim(),
+                       bio: $('profileBio').value.trim() };
+      if (!avatars.has(values.avatar)) throw new Error('请选择内置头像');
+      if ([...values.subject].length > 50) throw new Error('关注学科最多 50 个字符');
+      if ([...values.bio].length > 160) throw new Error('个人简介最多 160 个字符');
+      const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => v.profile[key] !== value));
+      const { user } = await API.updateProfile(name, changes);
       if (!active(v)) return;
       profile(user);
-      message('nameMsg', '显示名已保存');
+      message('nameMsg', '个人资料已保存');
     });
   }
 
@@ -274,7 +294,9 @@ const AccountsPage = (() => {
     $('selfHint').classList.toggle('hidden', !self);
     $('detailRole').value = user.role;
     const enabled = user.status === 'active';
-    $('toggleUser').textContent = enabled ? '禁用账号' : '启用账号';
+    $('freezeUser').classList.toggle('hidden', self || !enabled);
+    $('disablePermanently').classList.toggle('hidden', self || enabled || !user.frozen_until);
+    $('toggleUser').textContent = enabled ? '禁用账号' : user.frozen_until ? '立即解冻' : '启用账号';
     $('toggleUser').className = 'btn ' + (enabled ? 'btn-danger' : 'btn-secondary');
   }
 
@@ -325,7 +347,15 @@ const AccountsPage = (() => {
 
   function toggleUser() {
     const enabled = view.target?.status === 'active';
-    return changeUser({ status: enabled ? 'disabled' : 'active' }, enabled ? '禁用账号' : '启用账号');
+    return changeUser({ status: enabled ? 'disabled' : 'active' }, $('toggleUser').textContent);
+  }
+
+  function freezeUser() {
+    if (view?.target?.status === 'active') return changeUser({ freeze_hours: 24 }, '冻结账号 24 小时并结束所有会话');
+  }
+
+  function disablePermanently() {
+    if (view?.target?.frozen_until) return changeUser({ status: 'disabled' }, '改为永久禁用，取消自动解冻');
   }
 
   function resetPassword(e) {
@@ -348,11 +378,12 @@ const AccountsPage = (() => {
   });
   window.addEventListener('storage', (e) => {
     if (view && (e.key === 'token' || e.key === null) && API.getToken() !== view.token) {
+      hide();
       ChatPage.resetConversations();
       navigate('#login');
     }
   });
 
-  return { show, hide, retry, search, turn, saveName, changePassword, createUser, detail,
-    closeDetail, changeRole, toggleUser, resetPassword };
+  return { show, hide, retry, search, turn, saveName, previewAvatar, changePassword, createUser, detail,
+    closeDetail, changeRole, toggleUser, freezeUser, disablePermanently, resetPassword };
 })();

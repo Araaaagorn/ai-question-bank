@@ -164,7 +164,26 @@ static int edit_password(sqlite3 *db, const char *token, int id, int self,
         *error = "请检查旧密码和确认密码";
         return 400;
     }
-    return account_edit(db, token, id, self ? ACCOUNT_PASSWORD : ACCOUNT_RESET, password, old, out);
+    return account_edit(db, token, id, self ? ACCOUNT_PASSWORD : ACCOUNT_RESET, password, old, NULL, out);
+}
+
+/* 头像仅接受预设标识。学科和简介为空字符串时清空，省略时保留。 */
+static int valid_profile(const cJSON *input) {
+    const cJSON *v;
+    cJSON_ArrayForEach(v, input) {
+        if (!cJSON_IsString(v)) return 0;
+        const char *text = v->valuestring;
+        if (!strcmp(v->string, "name")) continue;
+        if (!strcmp(v->string, "avatar")) {
+            if (strcmp(text, "books") && strcmp(text, "rocket") && strcmp(text, "seedling") &&
+                strcmp(text, "star") && strcmp(text, "owl")) return 0;
+            continue;
+        }
+        int limit = !strcmp(v->string, "subject") ? 50 : !strcmp(v->string, "bio") ? 160 : -1;
+        int n = length(text);
+        if (n < 0 || n > limit) return 0;
+    }
+    return 1;
 }
 
 static int write_account(sqlite3 *db, const char *path, const char *method, const char *token,
@@ -174,8 +193,11 @@ static int write_account(sqlite3 *db, const char *path, const char *method, cons
         return credentials(db, token, input, !strcmp(path, "/auth/login"), out, error);
     if (!strcmp(path, "/me/profile") && !strcmp(method, "PUT")) {
         char *name = display_name(str(input, "name"));
-        if (!name || input->child->next) return 400;
-        return account_edit(db, token, actor, ACCOUNT_NAME, name, NULL, out);
+        if (!name || !valid_profile(input)) {
+            *error = "请检查显示名、内置头像及资料长度，学科限 50 字，简介限 160 字";
+            return 400;
+        }
+        return account_edit(db, token, actor, ACCOUNT_NAME, name, NULL, input, out);
     }
     if (!strcmp(path, "/me/password") && !strcmp(method, "PUT"))
         return edit_password(db, token, actor, 1, input, out, error);
@@ -188,8 +210,14 @@ static int write_account(sqlite3 *db, const char *path, const char *method, cons
     if (*rest || strcmp(method, "PATCH")) return 405;
     if (!input->child || input->child->next) return 400;
     char *role = str(input, "role"), *status = str(input, "status");
-    if (valid_role(role)) return account_edit(db, token, id, ACCOUNT_ROLE, role, NULL, out);
-    if (valid_status(status)) return account_edit(db, token, id, ACCOUNT_STATUS, status, NULL, out);
+    if (valid_role(role)) return account_edit(db, token, id, ACCOUNT_ROLE, role, NULL, NULL, out);
+    if (valid_status(status)) return account_edit(db, token, id, ACCOUNT_STATUS, status, NULL, NULL, out);
+    const cJSON *hours = cJSON_GetObjectItemCaseSensitive(input, "freeze_hours");
+    if (cJSON_IsNumber(hours) && hours->valuedouble == 24) {
+        int rc = account_edit(db, token, id, ACCOUNT_FREEZE, "disabled", NULL, NULL, out);
+        if (rc == 409) *error = "只能冻结其他已启用的账号";
+        return rc;
+    }
     return 400;
 }
 
@@ -220,7 +248,7 @@ enum MHD_Result account_route(struct MHD_Connection *conn, const char *path,
     const char *error = NULL;
     int status = 405;
     if (get) {
-        if (!strcmp(path, "/me/profile")) status = account_get(db, actor.user_id, out);
+        if (!strcmp(path, "/me/profile")) status = account_profile(db, actor.user_id, out);
         else if (!strcmp(path, "/admin/users")) status = list_users(conn, db, out);
         else if (!strncmp(path, "/admin/users/", 13)) {
             int id = positive(path + 13, NULL);

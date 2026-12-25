@@ -69,11 +69,13 @@ const AiPlatformPage = (() => {
     $('aiAdminPanel').classList.toggle('hidden', !admin);
     message('');
     if (!admin) {
+      $('aiConfigQuestion').value = '';
       await loadSettings();
       try { const data = await api('/teacher/duplicate-policy'); if (epoch === active) $('aiDuplicateMode').value = data.mode; }
       catch (error) { message(error.message); }
       return;
     }
+    $('aiModerationDetail').replaceChildren();
     await Promise.all([loadMonitor(active), loadReviews(active)]);
     try { const config = await api('/admin/platform-config'); if (epoch === active) $('aiPlatformReadonly').textContent = JSON.stringify(config, null, 2); }
     catch (error) { message(error.message); }

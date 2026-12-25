@@ -84,13 +84,14 @@ def main():
 
     # 1. 首问 → 任务成功才出现助手节点
     status, created = request('/api/v1/chat', 'POST',
-                              {'question_id': qid, 'message': '第一问：请解释'}, student)
+                              {'question_id': qid, 'message': '第一问：请解释', 'mode': 'hint'}, student)
     assert status == 202, (status, created)
     conversation = created['conversation_id']
     first = complete(created['job_id'], student)
     assert first['status'] == 'succeeded' and first.get('reply')
 
     tree = nodes(conversation, student)
+    assert tree['mode'] == 'hint'
     assert len(tree['nodes']) == 2, tree
     root = find(tree['nodes'], 'user')
     answer = find(tree['nodes'], 'assistant', parent=root['id'])

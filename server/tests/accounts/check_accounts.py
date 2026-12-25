@@ -1,9 +1,10 @@
-"""真实 HTTP 跨实例回归。仅用 SQLite 构造旧库、核对密码迁移与审计持久化。"""
+"""真实 HTTP 跨实例回归。仅用 SQLite 构造旧库、模拟冻结到期、核对密码迁移与审计持久化。"""
 import hashlib
 import json
 import sqlite3
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -18,6 +19,7 @@ PROFILE = "/me/profile"
 PASSWORD = "/me/password"
 FIELDS = {"id", "username", "name", "role", "status", "created_at"}
 DISPLAY = "学" * 49 + "🌟"
+EXTRA = {"avatar": "rocket", "subject": "数" * 49 + "🌟", "bio": "目标" * 80}
 
 
 def credentials(username, pw, role):
@@ -36,6 +38,7 @@ def check_access(client, student, teacher):
             ("GET", LOGS, None), ("GET", USERS, None), ("GET", USERS + "/1", None),
             ("POST", USERS, credentials("blocked", password(), "admin")),
             ("PATCH", USERS + "/1", {"role": "student"}),
+            ("PATCH", USERS + "/1", {"freeze_hours": 24}),
             ("PUT", USERS + "/1/password", {"new_password": password()}),
         ]:
             client.api(method, path, token, body, status)
@@ -49,12 +52,25 @@ def check_access(client, student, teacher):
 def check_profile(a, b, student, new):
     other = a.login("student")
     current = a.api("GET", PROFILE, student)["user"]
-    assert set(current) == FIELDS and current["id"] == 3 and current["status"] == "active"
+    assert set(current) == FIELDS | EXTRA.keys() and current["id"] == 3 and current["status"] == "active"
+    assert current["avatar"] == "books" and current["subject"] == current["bio"] == ""
     for name in ("  ", DISPLAY + "字", 42):
         a.api("PUT", PROFILE, student, {"name": name}, 400)
     a.api("PUT", PROFILE, student, {"name": "非法更改角色", "role": "admin"}, 400)
+    for bad in ({"avatar": "https://example.invalid/user.png"}, {"avatar": "data:image/svg+xml,%3Csvg%3E"},
+                {"avatar": "not-an-icon"}, {"subject": "字" * 51}, {"bio": "字" * 161},
+                {"bio": "分\n行"}, {"bio": None}, {"avatar": 1}, {"id": 2}, {"username": "other"}):
+        a.api("PUT", PROFILE, student, {"name": "未提交", **bad}, 400)
+    a.api("PUT", PROFILE, student, {"avatar": "owl"}, 400)
+    assert b.api("GET", PROFILE, other)["user"] == current
+    saved = b.api("PUT", PROFILE, student, {"name": current["name"], **EXTRA})["user"]
+    assert saved == {**current, **EXTRA}
+    assert a.api("GET", PROFILE, other)["user"] == saved
+    cleared = a.api("PUT", PROFILE, other, {"name": current["name"], "bio": ""})["user"]
+    assert cleared == {**saved, "bio": ""}
+    b.api("PUT", PROFILE, student, {"name": current["name"], "bio": EXTRA["bio"]})
     result = b.api("PUT", PROFILE, student, {"name": f" {DISPLAY} "})["user"]
-    assert result == {**current, "name": DISPLAY}
+    assert result == {**saved, "name": DISPLAY}
     assert a.api("GET", "/auth/me", other)["user"]["name"] == DISPLAY
     assert b.api("GET", PROFILE, other)["user"] == result
 
@@ -71,9 +87,11 @@ def check_profile(a, b, student, new):
 
 
 def check_management(a, b, admin):
-    for patch in ({"role": "teacher"}, {"status": "disabled"}):
+    for patch in ({"role": "teacher"}, {"status": "disabled"}, {"freeze_hours": 24}):
         b.api("PATCH", USERS + "/1", admin, patch, 409)
-    for patch in ({"role": "other"}, {"status": "deleted"}, {"role": "admin", "status": "disabled"}):
+    for patch in ({"role": "other"}, {"status": "deleted"}, {"role": "admin", "status": "disabled"},
+                  {"freeze_hours": -1}, {"freeze_hours": "24"}, {"freeze_hours": 24.5},
+                  {"frozen_until": 1}, {"freeze_hours": 24, "status": "active"}):
         a.api("PATCH", USERS + "/2", admin, patch, 400)
     for query in ("page=0", "page_size=101", "page=2a"):
         for path in (USERS, LOGS):
@@ -121,6 +139,77 @@ def check_management(a, b, admin):
     a.api("PATCH", path, admin, {"status": "active"})
     b.api("GET", PROFILE, current, expect=401)
     a.login("manager", reset)
+
+
+def check_freeze(a, b, db, admin):
+    name, pw = "temporary", password()
+    user = a.api("POST", USERS, admin, credentials(name, pw, "student"), 201)["user"]
+    path = f"{USERS}/{user['id']}"
+    freeze = {"freeze_hours": 24}
+    tokens = [c.login(name, pw) for c in (a, b)]
+    before = int(time.time())
+    frozen = b.api("PATCH", path, admin, freeze)["user"]
+    until = frozen["frozen_until"]
+    assert before + 86400 <= until <= int(time.time()) + 86400
+    assert frozen == {**user, "status": "disabled", "frozen_until": until}
+    assert a.api("GET", path, admin)["user"] == frozen
+    assert a.api("GET", USERS + "?status=disabled", admin)["users"] == [frozen]
+    a.api("PATCH", path, admin, freeze, 409)
+    for token in tokens:
+        b.api("GET", PROFILE, token, expect=401)
+    a.login(name, pw, 401)
+    assert b.api("PATCH", path, admin, {"status": "active"})["user"] == user
+    for token in tokens:
+        a.api("GET", PROFILE, token, expect=401)
+
+    def deadline(text, count=1):
+        # 仅在隔离测试库调整这一字段，服务端接口不接收客户端指定的时间戳。
+        with closing(sqlite3.connect(db)) as conn, conn:
+            cursor = conn.execute("UPDATE users SET value=? WHERE key_name=? AND value_name='freeze_until'",
+                                  (text, name))
+            assert cursor.rowcount == count
+
+    # 临时禁用转永久，即使状态名没变也必须移除到期标记。永久禁用不能降级成限时冻结。
+    old = b.login(name, pw)
+    a.api("PATCH", path, admin, freeze)
+    permanent = b.api("PATCH", path, admin, {"status": "disabled"})["user"]
+    assert permanent == {**user, "status": "disabled"}
+    deadline("1", 0)
+    a.api("PATCH", path, admin, freeze, 409)
+    a.login(name, pw, 401)
+    b.api("PATCH", path, admin, {"status": "active"})
+
+    # 异常值保守处理。仅规范、已到期的期限允许自动解冻，两个实例同时访问只记录一次。
+    b.api("PATCH", path, admin, freeze)
+    for value in ("1abc", "-1", "0"):
+        deadline(value)
+        a.login(name, pw, 401)
+    deadline("1")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("""CREATE TRIGGER reject_thaw_audit BEFORE INSERT ON audit_logs
+                        WHEN NEW.module='users' AND NEW.action='auto_unfreeze'
+                        BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END""")
+        try:
+            b.login(name, pw, 500)
+            values = dict(conn.execute("SELECT value_name,value FROM users WHERE key_name=?", (name,)))
+            assert values["status"] == "disabled" and values["freeze_until"] == "1"
+        finally:
+            conn.execute("DROP TRIGGER reject_thaw_audit")
+    results = race(2, lambda i: (a, b)[i].login(name, pw))
+    for token in results:
+        assert b.api("GET", PROFILE, token)["user"]["status"] == "active"
+    a.api("GET", PROFILE, old, expect=401)
+    deadline("1", 0)
+
+    a.api("PATCH", path, admin, freeze)
+    deadline("1")
+    assert b.api("GET", USERS + "?keyword=temporary&status=active", admin)["users"] == [user]
+    assert a.api("GET", path, admin)["user"] == user
+    for token in results:
+        a.api("GET", PROFILE, token, expect=401)
+    logs = a.api("GET", LOGS + "?module=users&action=auto_unfreeze", admin)["logs"]
+    assert len(logs) == 2 and all(row["actor_id"] is None and row["target_id"] == str(user["id"]) for row in logs)
+    return a.api("PATCH", path, admin, freeze)["user"]
 
 
 def race(count, operation):
@@ -231,7 +320,7 @@ def check_audit(client, db, admin, secrets):
     assert logs(query + f"&from={at + 1}")["total"] == 0
     writes = logs("module=users&actor_id=1&page_size=100")["logs"]
     actions = {row["action"] for row in writes if row["result"] == "success"}
-    assert {"role", "create", "reset_password", "status"} <= actions
+    assert {"role", "create", "reset_password", "status", "freeze_24h"} <= actions
     assert any(row["target_id"] == "3" and row["action"] == "status" for row in writes)
     own = logs("module=users&actor_id=3&page_size=100")["logs"]
     assert {"profile", "change_password"} <= {row["action"] for row in own if row["result"] == "success"}
@@ -241,7 +330,8 @@ def check_audit(client, db, admin, secrets):
     with closing(sqlite3.connect(db)) as conn:
         persisted = conn.execute("SELECT * FROM audit_logs").fetchall()
     text = json.dumps([persisted, rows, writes], ensure_ascii=False)
-    for secret in [*secrets, *DEMO.values(), DISPLAY, "$argon2id$", "password_hash", "Bearer "]:
+    for secret in [*secrets, *DEMO.values(), DISPLAY, EXTRA["bio"], EXTRA["subject"],
+                   "$argon2id$", "password_hash", "Bearer "]:
         assert secret not in text, "审计数据含敏感信息"
 
 
@@ -249,10 +339,11 @@ def check_atomic_revocation(a, b, db, admin, teacher):
     # 最后一步审计写失败，禁用和会话删除都必须回滚。
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("""CREATE TRIGGER reject_account_audit BEFORE INSERT ON audit_logs
-                        WHEN NEW.module='users' AND NEW.action='status'
+                        WHEN NEW.module='users' AND NEW.action IN ('status','freeze_24h')
                         BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END""")
         try:
             a.api("PATCH", USERS + "/2", admin, {"status": "disabled"}, 500)
+            a.api("PATCH", USERS + "/2", admin, {"freeze_hours": 24}, 500)
             assert b.api("GET", USERS + "/2", admin)["user"]["status"] == "active"
             assert a.api("GET", PROFILE, teacher)["user"]["role"] == "teacher"
         finally:
@@ -274,7 +365,7 @@ def check_failed_upgrade(client, db, old, digest):
         conn.executescript("DROP TRIGGER block_INSERT; DROP TRIGGER block_UPDATE;")
 
 
-def check_restart(db, admin, new):
+def check_restart(db, admin, new, frozen):
     # 模拟老版本 demo 教师账号：固定盐 SHA-256，缺少状态和创建时间。
     old = password()
     digest = hashlib.sha256(("ai-question-bank-demo-salt-2026" + old).encode()).hexdigest()
@@ -283,12 +374,22 @@ def check_restart(db, admin, new):
                      (digest,))
         conn.execute("DELETE FROM users WHERE key_name='teacher' AND value_name IN ('status','created_at')")
     with instance(db) as c:
+        path = f"{USERS}/{frozen['id']}"
+        assert c.api("GET", path, admin)["user"] == frozen
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE users SET value='1' WHERE key_name=? AND value_name='freeze_until'",
+                         (frozen["username"],))
+        assert c.api("GET", path, admin)["user"]["status"] == "active"
         saved = c.api("GET", USERS + "/3", admin)["user"]
+        assert set(saved) == FIELDS
         assert saved["status"] == "disabled" and saved["name"] == DISPLAY
         c.login("student", new, 401)
         c.api("PATCH", USERS + "/3", admin, {"status": "active"})
         c.login("student", expect=401)
-        c.login("student", new)
+        student = c.login("student", new)
+        me = c.api("GET", PROFILE, student)["user"]
+        assert all(me[key] == value for key, value in EXTRA.items())
+        assert not EXTRA.keys() & c.api("GET", "/auth/me", student)["user"].keys()
         c.login("teacher", expect=401)
         assert stored_hash(db, "teacher") == digest
         check_failed_upgrade(c, db, old, digest)
@@ -314,11 +415,12 @@ def main():
             assert stored_hash(db, "student").startswith("$argon2id$")
             check_atomic_revocation(a, b, db, admin, teacher)
             check_management(a, b, admin)
+            frozen = check_freeze(a, b, db, admin)
             marker = check_business_audit(a, b, admin, current, teacher)
             check_races(a, b, admin, new, current)
             check_audit(b, db, admin, [admin, student, teacher, new, current, marker])
-        check_restart(db, admin, new)
-        print("PASS: 跨实例资料、改密、重置、禁用、撤权、并发建号、审计与旧库升级")
+        check_restart(db, admin, new, frozen)
+        print("PASS: 跨实例资料、改密、重置、禁用、冻结与自动解冻、撤权、并发建号、审计与旧库升级")
 
 
 if __name__ == "__main__":

@@ -27,8 +27,15 @@ jobs:
         run: make -C server lint
       - name: 构建（gcc -Wall -Wextra）
         run: make -C server build
-      - name: 冒烟测试（健康检查 + 静态页）
+      - name: 服务端单元与集成测试
         run: make -C server test
+      - name: 用量核对、文档提取、查重与隔离恢复演练
+        run: |
+          python3 -B scripts/test_reconcile_usage.py
+          python3 -B scripts/test_extract_questions.py
+          python3 -B scripts/test_duplicate_search.py
+          python3 -B scripts/test_run_local.py
+          python3 -B scripts/verify_recovery.py
 
   # 前端静态页：无构建链，make -C web 分派语法检查与 Node stub 测试
   # （非分支保护 required check，结果在 PR 页可见；将来稳定后可加入保护）

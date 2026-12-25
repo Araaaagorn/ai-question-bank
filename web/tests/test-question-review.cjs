@@ -154,6 +154,8 @@ async function partB() {
       },
       isHidden: () => classes.has('hidden'),
       appendChild: (child) => { el.children.push(child); return child; },
+      setAttribute(name, value) { el[name] = value; },
+      focus() {},
       addEventListener: () => {}
     };
     let _innerHTML = '';
@@ -204,7 +206,7 @@ async function partB() {
       nextResponse = null;
       return send();
     }
-    if (path === 'questions') return ok({ questions: [original] });
+    if (path === 'questions' || path.startsWith('questions?')) return ok({ questions: [original], total: 1 });
     if (path === 'questions/55?include_version=1') return ok({ question: original });
     if (path === 'submission-teachers') return ok({ teachers: [
       { id: 2, display_name: '<img>老师', allow_submission: true, require_review: false },
@@ -278,6 +280,52 @@ async function partB() {
   check('B8 写请求断网不伪造成功', !el('questionSubmitError').isHidden() &&
     el('questionSubmitMsg').isHidden() && !el('questionSubmitBtn').disabled);
 
+  const duplicate = (code = 'DUPLICATE_WARNING') => {
+    const safety = { candidates: [{question_id: 55, content: '<img>相似题', score: 0.92}] };
+    if (code === 'DUPLICATE_WARNING') safety.confirmation = 'one-time-token';
+    nextResponse = () => ({ ok: false, status: 409, json: async () => ({code, safety}) });
+  };
+  const panel = () => el('questionSubmitForm').children.find(item => item.id === 'qsDuplicatePanel');
+  duplicate('DUPLICATE_BLOCKED');
+  await qs.submit();
+  const blockedCount = calls.length;
+  await qs.confirmDuplicate();
+  check('B9 禁止重复时只有转义后的候选，无法确认绕过', panel().innerHTML.includes('92%') &&
+    panel().innerHTML.includes('&lt;img&gt;') && !panel().innerHTML.includes('qsConfirmDuplicate') &&
+    calls.length === blockedCount);
+  qs.editDuplicate();
+  duplicate();
+  await qs.submit();
+  check('B10 警告显示候选和确认入口，令牌不入 DOM', !panel().isHidden() &&
+    panel().innerHTML.includes('qsConfirmDuplicate') && !panel().innerHTML.includes('one-time-token'));
+  const beforeChanged = calls.length;
+  el('qsContent').value = '修改后的题';
+  await qs.confirmDuplicate();
+  check('B11 内容变化不能重放旧确认', calls.length === beforeChanged &&
+    !el('questionSubmitBtn').disabled && el('questionSubmitError').textContent.includes('查重'));
+  duplicate();
+  await qs.submit();
+  const beforeConfirm = calls.length;
+  await Promise.all([qs.confirmDuplicate(), qs.confirmDuplicate()]);
+  check('B12 只发送一次确认，携带原题版本与一次性凭据', calls.length === beforeConfirm + 1 &&
+    last().body.duplicate_confirmation === 'one-time-token' && last().body.target_question_id === 55 &&
+    last().body.base_question_version === 5 && panel().isHidden());
+  await goto('#question-submit');
+  el('qsTeacher').value = '2';
+  duplicate();
+  await qs.submit();
+  failOnce(409, 'DUPLICATE_CONFIRMATION_INVALID');
+  await qs.confirmDuplicate();
+  check('B13 过期确认允许重新查重且保留目标教师', last().body.target_teacher_id === 2 &&
+    !el('questionSubmitBtn').disabled && el('questionSubmitError').textContent.includes('过期'));
+  failOnce(422, 'CONTENT_BLOCKED');
+  await qs.submit();
+  check('B14 安全拦截显示未保存，不重用上次凭据', !last().body.duplicate_confirmation &&
+    el('questionSubmitError').textContent.includes('未保存'));
+  nextResponse = () => ok({submission: {...pending, moderation_status: 'pending'}});
+  await qs.submit();
+  check('B15 需要复核时不显示自动通过', /等待内容复核/.test(message()) && !/自动通过/.test(message()));
+
   rows = [pending, approved, suggestion];
   await goto('#submissions');
   check('C1 我的投稿不传 student_id，展示各状态、驳回意见、题目链接', last().path === 'submissions?page=1&page_size=20' &&
@@ -303,8 +351,11 @@ async function partB() {
   await rp.edit();
   check('C6 重新加载原题当前版本并保留上次建议', last().path === 'questions/55?include_version=1' &&
     el('qsContext').innerHTML.includes('原题已更新') && el('qsContent').value === suggestion.content);
+  duplicate();
   await qs.submit();
+  await qs.confirmDuplicate();
   check('C7 PUT 携带最新版本和轮次，不改归属及审核字段', last().method === 'PUT' && last().path === 'submissions/7' &&
+    last().body.duplicate_confirmation === 'one-time-token' &&
     last().body.base_question_version === 5 && last().body.attempt === 2 &&
     !('target_teacher_id' in last().body || 'target_question_id' in last().body || 'review_comment' in last().body) &&
     message().includes('第 3 轮'));
@@ -388,6 +439,9 @@ async function partB() {
   await rp.review('approve');
   check('E2 管理员详情只读，直接调用也不发送审核', html().includes('仅教师可执行') &&
     !html().includes('ReviewPage.review(') && beforeAdmin === calls.length);
+  detail = { ...pending, moderation_status: 'pending' };
+  await goto('#review/7');
+  check('E2b 管理员可从投稿跳到复核入口', html().includes('#ai-admin') && html().includes('刷新复核状态'));
   await goto('#questions');
   check('E3 跨页后编辑器和详情均隐藏', el('page-review').isHidden() && el('page-question-submit').isHidden());
   console.log('\n结果：' + pass + ' 通过 / ' + fail + ' 失败');

@@ -9,6 +9,12 @@ const ReviewPage = (() => {
     if (e.networkError) return '网络异常，请先在列表核实结果后再试。';
     return ({
       SUBMISSION_CLOSED: '该教师已关闭投稿。',
+      DUPLICATE_WARNING: '发现相似题目，请重新提交并核对候选。',
+      DUPLICATE_BLOCKED: '教师已禁止重复投稿，请修改后重试。',
+      DUPLICATE_CONFIRMATION_INVALID: '查重确认已过期或内容有变，请重新提交并查重。',
+      DUPLICATE_UNAVAILABLE: '查重服务暂不可用，稿件未保存，请稍后重试。',
+      CONTENT_BLOCKED: '内容未通过安全检查，稿件未保存，请修改后再提交。',
+      MODERATION_UNAVAILABLE: '安全检查暂不可用，稿件未保存，请稍后重试。',
       MODERATION_PENDING: '内容复核尚未完成，请稍后刷新。',
       SUBMISSION_VERSION_CONFLICT: '原题版本已变更，请重新核对原题。教师可驳回这份建议，让学生按最新版本重提。',
       SUBMISSION_ALREADY_REVIEWED: '该投稿已处理，请刷新查看最新状态。',
@@ -128,7 +134,8 @@ const ReviewPage = (() => {
     const reviewer = validId(s.reviewer_id) ? `审核教师 #${s.reviewer_id}`
       : s.status === 'approved' ? '自动通过' : '';
     const details = [route, reviewer, validId(s.owner_teacher_id) ? `归属 #${s.owner_teacher_id}` : ''];
-    if (s.moderation_status) details.push('内容复核' + (labels[s.moderation_status] || '中'));
+    if (s.moderation_status) details.push('内容复核' + (s.moderation_status === 'pending' ? '中' :
+      labels[s.moderation_status] || '中'));
     const link = validId(s.approved_question_id)
       ? `<a href="#chat/${s.approved_question_id}">查看入库题目 #${s.approved_question_id}</a>` : '';
     return `<div class="submission-meta">
@@ -194,8 +201,13 @@ const ReviewPage = (() => {
       ${editButton}
       <button class="btn btn-danger" onclick="ReviewPage.review('reject')">驳回</button>`;
     } else if (!view.mine && s.status === 'pending') {
-      actions = view.role === 'admin' ? '仅教师可执行审核操作。'
+      actions = view.role === 'admin' ? '仅教师可执行审核操作。' +
+        (s.moderation_status === 'pending' ? '<a href="#ai-admin">前往内容安全复核</a>' : '')
         : s.student_id === API.getUser().id ? '不能审核自己的投稿。' : '需先通过本轮内容复核。';
+    }
+    if (s.status === 'pending' && s.moderation_status === 'pending') {
+      actions += '<p class="submission-hint">管理员复核通过后，仍需教师审核。</p>' +
+        '<button type="button" class="btn btn-sm btn-secondary" onclick="ReviewPage.load()">刷新复核状态</button>';
     }
     view.detail = s;
     $('reviewList').innerHTML = `<article class="question-detail">

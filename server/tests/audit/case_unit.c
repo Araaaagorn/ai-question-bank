@@ -89,6 +89,14 @@ int main(int argc, char **argv) {
     assert(audit_chat(db, 3, "POST", 403, NULL) == 0);
     assert(audit_record(db, 0, "auth", "login", NULL, 401) == 0);
     assert(audit_record(db, 3, "users", "create", "private-name", 201) == -1);
+    assert(audit_record(db, 3, "exports", "create", NULL, 201) == 0);
+    assert(audit_record(db, 3, "exports", "retry", NULL, 400) == 0);
+    assert(audit_record(db, 3, "unknown_module", "create", NULL, 201) == -1);
+    assert(audit_record(db, 3, "exports", "retry", "private-name", 400) == -1);
+    assert(scalar(db, "SELECT count(*) FROM audit_logs WHERE module='exports' AND actor_id=3 "
+                      "AND target_id IS NULL AND action='create' AND result='success'") == 1);
+    assert(scalar(db, "SELECT count(*) FROM audit_logs WHERE module='exports' AND actor_id=3 "
+                      "AND target_id IS NULL AND action='retry' AND result='failure'") == 1);
     assert(audit_record(db, 2, "questions", "review", "9223372036854775807", 404) == 0);
     assert(audit_record(db, 2, "questions", "review", "9223372036854775808", 404) == -1);
     assert(scalar(db, "SELECT count(*) FROM audit_logs WHERE target_id='9223372036854775807'") == 1);

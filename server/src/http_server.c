@@ -1,6 +1,7 @@
 /* 启用 POSIX 接口（sigaction 等），配合 -std=c11 使用 */
 #define _POSIX_C_SOURCE 200809L
 
+#include <arpa/inet.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -257,6 +258,14 @@ int http_server_start(const AppConfig *cfg) {
     /* cfg and startup state are immutable until all workers have stopped. */
     g_stop = 0;
     signal(SIGPIPE, SIG_IGN);
+    /* Optional loopback bind for an SSH tunnel or a same-host reverse proxy. */
+    const char *host = getenv("BIND_ADDRESS");
+    if (!host || !*host) host = "0.0.0.0";
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(cfg->port) };
+    if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
+        fprintf(stderr, "BIND_ADDRESS 须为 IPv4 地址\n");
+        return -1;
+    }
     ServerContext server = { cfg, chat_executor_start(cfg) };
     if (!server.executor) return -1;
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_ALLOW_SUSPEND_RESUME;
@@ -285,6 +294,7 @@ int http_server_start(const AppConfig *cfg) {
         (uint16_t)cfg->port, NULL, NULL,
         &request_handler, &server,
         MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
+        MHD_OPTION_SOCK_ADDR, (struct sockaddr *)&address,
         MHD_OPTION_ARRAY, options,
         MHD_OPTION_END);
     if (daemon == NULL) {
@@ -297,7 +307,7 @@ int http_server_start(const AppConfig *cfg) {
     fprintf(stderr, "[http] mode=%s workers=%u connection_limit=%u\n",
             cfg->mhd_mode, threads, cfg->mhd_connection_limit);
     g_started_at = time(NULL);
-    fprintf(stderr, "✔ HTTP 服务运行中: http://0.0.0.0:%d （Ctrl+C 停止）\n", cfg->port);
+    fprintf(stderr, "✔ HTTP 服务运行中: http://%s:%d （Ctrl+C 停止）\n", host, cfg->port);
     while (!g_stop) sleep(1);
 
     chat_executor_stop(server.executor);

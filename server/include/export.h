@@ -61,6 +61,10 @@ const char *export_format_content_type(const char *format);
 /** @return 1 表示 AI 解答数据源已就绪（v1.1 起恒为 1，存储契约就绪；按题缺失属正常态）。 */
 int export_ai_available(void);
 
+/** 只读取公开副本。0=成功（*out 由调用者 free），1=无有效副本，-1=存储错误。
+ * revision 可为 NULL。撤销后仍能取到修订号。 */
+int export_ai_answer(sqlite3 *db, int question_id, char **out, int *revision);
+
 /**
  * @brief 读取导出策略。未设置或值损坏时返回默认值（允许导出、允许带答案）。
  * @param allow_export  输出：是否允许导出（约束学生等非归属方）。

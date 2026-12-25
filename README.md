@@ -1,14 +1,11 @@
 # AI+题库智能教学平台
 
 
-> **当前默认 AI 路由模式为 `teacher`（教师自管 API）**：教师登录后管理自己的 `/api/v1/teacher/ai-api`；学生调用按题目归属教师的配置校验并扣减日额度（默认每学生/每教师/上海自然日 20 次），不叠加旧 `platform` CLI 授权、也不回退平台 Key。接口与配额规则见 [`docs/teacher-api.md`](docs/teacher-api.md)、[`docs/pi-chat-api.md`](docs/pi-chat-api.md)（1.3）与 [`docs/ai-access.md`](docs/ai-access.md)。
+[部署与维护](docs/deployment.md) · [使用手册](docs/user-guide.md) · [用况与缺口](docs/用况实现状态与缺口分析.md) · [本次验收](docs/acceptance.md)
 
+教师维护题库、审核投稿、配置 AI 和编排试卷。学生可投稿、提出修改建议、获取分层提示并沿对话树追问。管理员管理账号，检查内容、用量、审计和运行状态。
 
-一个面向教育场景的 **多教师、多学生、多租户** 智能题库与试卷管理平台。教师维护题库/试卷并配置 AI 解答；学生提交题目、查看 AI 解答、在同题多轮对话中追问；管理员负责用户、全局 API、审计与运维。
-
-当前已实现功能的权威规格见 [`docs/详细功能说明书.md`](docs/详细功能说明书.md)；整体愿景（含部分尚未实现的目标功能）见 [`docs/AI题库项目整体预期功能说明书.md`](docs/AI题库项目整体预期功能说明书.md)。
-
-**面向对象分析与设计文档**（用况图/类图/顺序图/状态图/包图 + OOD 设计，含 PlantUML 源文件与渲染图）见 [`OOA_OOD/README.md`](OOA_OOD/README.md)。
+默认 `teacher` 模式下，教师通过「AI 配置」绑定密钥。学生按题目所属教师使用额度，默认每天每位教师 20 次。平台兼容模式使用单独的[运维授权](docs/ai-access.md)。[设计图](OOA_OOD/README.md)保留课程阶段快照，当前范围以[用况核对表](docs/用况实现状态与缺口分析.md)为准。
 
 ## 技术栈（C 语言）
 
@@ -44,43 +41,19 @@
 
 ## 快速开始
 
-### 在课程服务器（Linux）上
+在 Linux 或 WSL 的仓库根目录操作，先按[部署手册](docs/deployment.md)安装开发库。要求 Node ≥ 22.19、SQLite ≥ 3.35、Python ≥ 3.9。
 
 ```bash
-# 1. 环境检查与系统依赖安装（gcc / make / libmicrohttpd / libcurl / sqlite3 / OpenSSL / libargon2）
-bash scripts/check_env.sh          # 先检查，缺什么看提示
-sudo bash scripts/install_env.sh   # 安装系统依赖（可只装缺的）
-
-# 2. 构建 + 测试 + 运行
-make build && make test            # 编译 + 冒烟测试（健康检查 + 静态页）
-make -C server run                 # 启动服务 http://<服务器IP>:8000
-curl http://<服务器IP>:8000/api/v1/health   # 应返回 {"status":"ok"}
+bash scripts/find_ai_node.sh || bash scripts/install_ai_node.sh
+make -C ai-service install
+make lint build
+python3 scripts/run_local.py --init-only
+python3 scripts/run_local.py
 ```
 
-### 本地 Windows 开发
+打开 [http://127.0.0.1:8000](http://127.0.0.1:8000)。在私密终端从 `data/local/local.json` 单独取出所需角色的初始口令。此文件还含主密钥，不要转发。Ctrl+C 结束服务。
 
-建议使用 **WSL（Ubuntu）** 或直接在课程服务器上开发（C 后端依赖 Linux 库）。
-`scripts/check_env.ps1` 可检查 git / gcc / make 是否就绪。
-
-### 配置
-
-服务端通过**环境变量**读取配置（默认值见 `server/src/config.c`）：
-
-```bash
-PORT=8000                       # 监听端口
-DATABASE_PATH=data/ai_question_bank.db
-WEB_ROOT=../web                 # 静态页根目录（相对 server/ 工作目录）
-AI_SERVICE_URL=http://127.0.0.1:8001   # C只访问内部Pi服务
-AI_SERVICE_TOKEN=                   # C与Pi共享内部凭证，与用户token不同
-AI_CONNECT_TIMEOUT_MS=500           # 内部HTTP连接超时，毫秒
-AI_REQUEST_TIMEOUT_MS=2000          # 内部HTTP总超时（含连接），毫秒
-```
-
-模型的 `AI_API_BASE_URL / AI_MODEL / AI_API_KEY` 仅配置在 Pi 服务环境；C不再读取这些旧变量。
-
-生产部署：复制 `server/.env.example` 为 `server/.env` 填写，由 systemd `EnvironmentFile` 加载。
-
-题目接口见 [docs/questions.md](docs/questions.md)。学生投稿、修改建议、教师审核与策略、多实例压测见 [docs/submissions.md](docs/submissions.md)。
+默认是本地模拟模型。使用真实模型时以 `--live` 重启，先用教师账号配置供应商 Key 并新建一道题，再用学生账号打开该题。浏览器离线打开页面不能验证整套服务。转赠、导出权限、PDF 和图片提取步骤见[使用手册](docs/user-guide.md)。完整测试需要 Redis ≥ 6.2 和支持 `-e` 的 Nginx。
 
 ## Pi Agent 后端
 

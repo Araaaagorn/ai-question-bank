@@ -529,6 +529,17 @@ static int item_finish(sqlite3 *db, const char *job_id, int exam_id, const char 
     return 0;
 }
 
+static ExportOptions job_options(const cJSON *job) {
+    const cJSON *opts = cJSON_GetObjectItem(job, "options");
+    ExportOptions options = {
+        !cJSON_IsFalse(cJSON_GetObjectItem(opts, "options")),
+        !cJSON_IsFalse(cJSON_GetObjectItem(opts, "answers")),
+        !cJSON_IsFalse(cJSON_GetObjectItem(opts, "analysis")),
+        cJSON_IsTrue(cJSON_GetObjectItem(opts, "ai"))
+    };
+    return options;
+}
+
 static ExportJobError job_render_item(sqlite3 *db, const char *job_id,
                                        const char *base_dir, const char *format,
                                        const ExportOptions *options, int exam_id) {
@@ -601,20 +612,7 @@ int export_job_get(sqlite3 *db, int user_id, const char *role,
 
     char format[24];
     snprintf(format, sizeof format, "%s", json_str_field(job, "format"));
-    ExportOptions options = { 1, 1, 1, 0 };
-    {
-        const cJSON *opts = cJSON_GetObjectItem(job, "options");
-        if (cJSON_IsObject(opts)) {
-            const cJSON *flag = cJSON_GetObjectItem(opts, "options");
-            if (cJSON_IsBool(flag)) options.include_options = cJSON_IsTrue(flag) ? 1 : 0;
-            flag = cJSON_GetObjectItem(opts, "answers");
-            if (cJSON_IsBool(flag)) options.include_answers = cJSON_IsTrue(flag) ? 1 : 0;
-            flag = cJSON_GetObjectItem(opts, "analysis");
-            if (cJSON_IsBool(flag)) options.include_analysis = cJSON_IsTrue(flag) ? 1 : 0;
-            flag = cJSON_GetObjectItem(opts, "ai");
-            if (cJSON_IsBool(flag)) options.include_ai = cJSON_IsTrue(flag) ? 1 : 0;
-        }
-    }
+    ExportOptions options = job_options(job);
 
     cJSON *items = cJSON_GetObjectItem(job, "items");
     int n = cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
@@ -791,7 +789,8 @@ int export_job_download(sqlite3 *db, int user_id, const char *role,
     }
 
     /* 下载时卷级复核（验收标准 2）：撤权后不能再下载旧文件。 */
-    Verdict v = verdict_for(db, user_id, role, exam_id, NULL);
+    int allow_answers = 0;
+    Verdict v = verdict_for(db, user_id, role, exam_id, &allow_answers);
     if (v == VERDICT_NOT_FOUND) {
         cJSON_Delete(job);
         return EXPORT_JOB_EXAM_NOT_FOUND;
@@ -821,7 +820,24 @@ int export_job_download(sqlite3 *db, int user_id, const char *role,
         cJSON_Delete(job);
         return EXPORT_JOB_NOT_FOUND; /* 文件缺失/过期 → 404 EXPORT_JOB_NOT_FOUND。 */
     }
+    ExportOptions options = job_options(job);
     cJSON_Delete(job);
+    /* 旧作业可能含有已撤销或已替换的公开文本，或策略变化前的答案。
+     * 四种格式均确定性渲染，按当前授权在内存复核，不重写已落盘文件。 */
+    if (options.include_ai || (!allow_answers && (options.include_answers || options.include_analysis))) {
+        if (!allow_answers) options.include_answers = options.include_analysis = options.include_ai = 0;
+        cJSON *exam = NULL;
+        ExportBuffer current = { NULL, 0 };
+        int ok = exams_get(db, exam_id, &exam) == EXAMS_OK &&
+                 export_render(db, exam, format, &options, &current) == EXPORT_OK;
+        cJSON_Delete(exam);
+        int same = ok && current.len == buffer.len && !memcmp(current.data, buffer.data, buffer.len);
+        export_buffer_free(&current);
+        if (!same) {
+            export_buffer_free(&buffer);
+            return ok ? EXPORT_JOB_FORBIDDEN : EXPORT_JOB_STORE_FAILED;
+        }
+    }
     if (out_format != NULL && format_sz > 0) snprintf(out_format, format_sz, "%s", format);
     if (out_file != NULL) {
         out_file->data = buffer.data;

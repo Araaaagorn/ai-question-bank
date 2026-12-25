@@ -7,9 +7,12 @@
 #include <openssl/crypto.h>
 #include "teacher_api_routes.h"
 #include "teacher_api.h"
+#include "quota.h"
+#include "ai_platform.h"
+#include "audit.h"
 #include "auth.h"
 
-static enum MHD_Result send_json(struct MHD_Connection *conn,int status,cJSON *root) {
+static enum MHD_Result send_with_methods(struct MHD_Connection *conn,int status,cJSON *root,const char *allow) {
     char *json=root ? cJSON_PrintUnformatted(root) : NULL;
     cJSON_Delete(root);
     if (!json) { status=500; json=strdup("{\"error\":\"服务器内部错误\",\"code\":\"INTERNAL_ERROR\"}"); }
@@ -24,9 +27,12 @@ static enum MHD_Result send_json(struct MHD_Connection *conn,int status,cJSON *r
         snprintf(seconds,sizeof(seconds),"%lld",(long long)(86400-((now+28800)%86400)));
         MHD_add_response_header(response,"Retry-After",seconds);
     }
-    if (status==405) MHD_add_response_header(response,"Allow","GET, PUT, PATCH");
+    if (status==405) MHD_add_response_header(response,"Allow",allow);
     enum MHD_Result result=MHD_queue_response(conn,(unsigned int)status,response);
     MHD_destroy_response(response); return result;
+}
+static enum MHD_Result send_json(struct MHD_Connection *conn,int status,cJSON *root) {
+    return send_with_methods(conn,status,root,"GET, PUT, PATCH");
 }
 static enum MHD_Result error_json(struct MHD_Connection *conn,int status,const char *code) {
     cJSON *root=cJSON_CreateObject();
@@ -55,9 +61,54 @@ static cJSON *parse(const char *body,size_t length,const char *first,const char 
 enum MHD_Result teacher_api_route(struct MHD_Connection *conn,const char *url,const char *method,
                                   const char *body,size_t length,const AppConfig *cfg, sqlite3 *db) {
     SessionInfo s_info;
-    if (session_lookup(db, extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization")), &s_info) != 0)
+    const char *token=extract_bearer_token(MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Authorization"));
+    if (session_lookup(db,token,&s_info) != 0)
         return error_json(conn,401,"UNAUTHORIZED");
     SessionInfo *session=&s_info;
+    if (!strcmp(url,"/api/v1/ai/quotas") || !strcmp(url,"/api/v1/donations") ||
+        !strcmp(url,"/api/v1/teacher/donation-usage")) {
+        int rules=!strcmp(url,"/api/v1/ai/quotas");
+        cJSON *input=NULL,*out=NULL;
+        if (strcmp(method,"GET")) {
+            int donations=!strcmp(url,"/api/v1/donations");
+            if (!((rules && !strcmp(method,"PUT")) || (donations && !strcmp(method,"POST")))) {
+                cJSON *error=cJSON_CreateObject();
+                cJSON_AddStringToObject(error,"error","请求方法不支持");
+                cJSON_AddStringToObject(error,"code","METHOD_NOT_ALLOWED");
+                return send_with_methods(conn,405,error,rules ? "GET, PUT" : donations ? "GET, POST" : "GET");
+            }
+            const char *media=MHD_lookup_connection_value(conn,MHD_HEADER_KIND,"Content-Type");
+            if (!media || strncmp(media,"application/json",16) || (media[16] && media[16]!=';'))
+                return error_json(conn,415,"UNSUPPORTED_MEDIA_TYPE");
+            input=ai_parse(body,length);
+            int valid=cJSON_IsObject(input);
+            const cJSON *field=NULL;
+            cJSON_ArrayForEach(field,input) {
+                const char *key=field->string;
+                if (!key || (strcmp(key,"teacher_id") && (rules ?
+                    (strcmp(key,"scope") && strcmp(key,"target_id") && strcmp(key,"calls") &&
+                     strcmp(key,"tokens") && strcmp(key,"cents") && strcmp(key,"reset")) :
+                    (strcmp(key,"amount") && strcmp(key,"idempotency_key") && strcmp(key,"expires_at"))))) valid=0;
+            }
+            if (!valid) { cJSON_Delete(input); return error_json(conn,400,"INVALID_REQUEST"); }
+        }
+        const char *code=NULL;
+        int status=quota_request(db,cfg,token,session,url,input,&out,&code);
+        /* Same idempotency key returned an existing gift: no second event. */
+        if (input && (rules || status!=200)) {
+            const char *action=rules ?
+                (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(input,"reset")) ? "quota_reset" : "quota_set")
+                : "donate";
+            int target=ai_number(input,"teacher_id",session->user_id);
+            char id[32];
+            snprintf(id,sizeof(id),"%d",target);
+            if (audit_record(db,session->user_id,"teacher_api",action,target>0 ? id : NULL,status))
+                fprintf(stderr,"[teacher-api] quota audit failed\n");
+        }
+        cJSON_Delete(input);
+        if (status>=400) { cJSON_Delete(out); return error_json(conn,status,code); }
+        return send_json(conn,status,out);
+    }
     if (!strcmp(url,"/api/v1/ai/access")) {
         if (strcmp(method,"GET")) {
             /* 独立Allow头以保持权限查询只读。 */

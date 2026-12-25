@@ -1,0 +1,43 @@
+#page-usage .container { max-width: 990px; }
+#page-usage #usageReload { margin-left: auto; }
+#usageStatus:not(:empty) {
+  padding: 10px 14px;
+  margin: 0 0 12px;
+  background: #eef5ff;
+  color: #1e40af;
+  border-radius: 8px;
+  line-height: 1.5;
+}
+#page-usage .account-row { margin-top: 14px; gap: 10px; }
+#page-usage label { flex: 1 1 110px; min-width: 0; color: #475569; font-size: 13px; }
+#page-usage #donateForm label:first-child { flex: 2 1 260px; }
+#page-usage #limitForm label:first-child { flex-basis: 155px; }
+#page-usage input, #page-usage select {
+  display: block;
+  height: 40px;
+  width: 100%;
+  padding: 7px 9px;
+  margin-top: 6px;
+  font: inherit;
+  font-size: 14px;
+  border-radius: 7px;
+  color: #0f172a;
+  background: white;
+  border: 1px solid #cbd5e1;
+}
+#page-usage input:disabled { background: #f8fafc; }
+#page-usage p { color: #55647a; font-size: 13px; }
+#page-usage .usage-empty { margin-bottom: 0; }
+.usage-table { overflow: auto; max-height: 380px; margin-top: 12px; }
+.usage-table table { width: 100%; border-collapse: collapse; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-table th, .usage-table td {
+  text-align: left;
+  padding: 10px;
+  border-bottom: 1px solid #eef2f7;
+  font-size: 14px;
+}
+.usage-table th { color: #475569; font-weight: 500; background: #f5f7fa; position: sticky; top: 0; }
+.usage-metrics, .usage-columns { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); }
+.usage-columns { grid-template-columns: repeat(auto-fit,minmax(min(100%,280px),1fr)); }
+.usage-metrics > div { color: #475569; line-height: 1.6; }
+.usage-metrics strong { display: block; color: #1d4ed8; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, ProxyHandler
 
@@ -47,6 +48,7 @@ with tempfile.TemporaryDirectory(prefix='teacher-api-test-') as tmp:
     env={**os.environ,'AQB_SKIP_ENV_FILE':'1','AI_ROUTING_MODE':'teacher','AI_MOCK':'1','AI_API_KEY':'',
          'AI_MOCK_DELAY_MS':'100','AI_SERVICE_PORT':'0','AI_SERVICE_TOKEN':secrets.token_hex(32),
          'AI_KEY_ENCRYPTION_KEY':secrets.token_hex(32),'AI_STUDENT_DAILY_LIMIT':'2',
+         'AI_DONATIONS_ENABLED':'1','AI_BUDGET_MICRO_CNY_PER_TOKEN':'2',
          'DEMO_ADMIN_PW':'admin123','DEMO_TEACHER_PW':'teacher123','DEMO_STUDENT_PW':'student123',
          'DATABASE_PATH':str(db),'WEB_ROOT':str(repo/'web')}
     try:
@@ -198,6 +200,43 @@ console.log('frontend teacher API client passed');
             stats=expect(base,stats_path,200,token=admin)[0]
             assert stats=={'total_calls':4,'teachers':2,'by_day':[{'day':today,'calls':4}],
                            'by_teacher':[{'teacher_id':2,'calls':3},{'teacher_id':second_id,'calls':1}]},stats
+            # 额度表、学生转赠、跨权限、真实任务预检和回执聚合。
+            rules='/api/v1/ai/quotas'
+            gifts='/api/v1/donations'
+            expect(base,rules,401)
+            expect(base,rules,403,'PUT',{'scope':'teacher','calls':10},student)
+            expect(base,rules,403,'PUT',{'scope':'teacher','teacher_id':second_id,'calls':10},teacher)
+            expect(base,rules,404,'PUT',{'scope':'question','target_id':102,'calls':1},teacher)
+            expect(base,rules,400,'PUT',{'scope':'teacher','calls':1.5},teacher)
+            today_usage=expect(base,rules,200,token=teacher)[0]['today'][0]
+            assert today_usage['own']==1 and today_usage['tokens'] is not None,today_usage
+            expect(base,rules,200,'PUT',{'scope':'student','target_id':student_id,'calls':5},teacher)
+            reset=expect(base,'/api/v1/me/quota',200,token=student)[0]['reset_at']
+            expires=int(datetime.fromisoformat(reset.replace('Z','+00:00')).timestamp())
+            gift={'teacher_id':2,'amount':2,'idempotency_key':'once-per-click','expires_at':expires}
+            for invalid in (None, str(expires), expires+0.5):
+                expect(base,gifts,400,'POST',{**gift,'expires_at':invalid},student,'INVALID_REQUEST')
+            for stale in (expires-86400,expires+86400):
+                expect(base,gifts,409,'POST',{**gift,'expires_at':stale},student,'DONATION_EXPIRED')
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                replay=list(pool.map(lambda _:request(base,gifts,'POST',gift,student),range(3)))
+            assert sorted(x[0] for x in replay)==[200,200,201],replay
+            assert len({x[1]['donation']['id'] for x in replay})==1
+            assert all(x[1]['donation']['expires_at']==expires for x in replay)
+            expect(base,gifts,409,'POST',{**gift,'amount':1},student,'IDEMPOTENCY_CONFLICT')
+            expect(base,gifts,400,'POST',{**gift,'idempotency_key':'new-click'},student,'DONATION_INSUFFICIENT_QUOTA')
+            assert expect(base,gifts,200,token=student_b)[0]['donations']==[]
+            m=expect(base,'/api/v1/me/quota',200,token=student)[0]['teachers']
+            mine=next(t for t in m if t['teacher_id']==2)
+            assert mine['remaining']==1 and mine['call_count']==2 and mine['donated']==2
+            expect(base,rules,200,'PUT',{'scope':'question','target_id':101,'calls':1},teacher)
+            assert not expect(base,'/api/v1/ai/access?question_id=101',200,token=student)[0]['ai_access']['allowed']
+            expect(base,'/api/v1/chat',429,'POST',{'question_id':101,'message':'test'},student,'AI_QUOTA_EXCEEDED')
+            expect(base,rules,200,'PUT',{'scope':'question','target_id':101,'reset':True},teacher)
+            own=submit(token=teacher); assert own[0]==202 and finish(own[1],teacher)['status']=='succeeded'
+            assert expect(base,gifts,200,token=teacher)[0]['donations'][0]['used']==1
+            assert expect(base,'/api/v1/teacher/donation-usage',200,token=teacher)[0]['usage'][0]['question_id']==101
+            assert expect(base,usage_path,200,token=teacher)[0]['total_calls']==3
             pi.terminate(); pi.wait(timeout=5)
             expect(base,'/api/v1/chat',503,'POST',{'question_id':101,'message':'test'},student_b,'AI_SERVICE_UNAVAILABLE')
             assert expect(base,'/api/v1/ai/access?question_id=101',200,token=student_b)[0]['quota']['remaining']==0

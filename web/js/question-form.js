@@ -53,6 +53,8 @@ const QuestionFormPage = (() => {
     $('qfAnalysis').value = '';
     $('qfAnswer').value = '';
     $('qfKnowledge').value = '';
+    $('qfDifficulty').value = '';
+    $('qfTags').value = '';
     $('qOptionsContainer').innerHTML = '';
     currentType = 'single_choice';
     document.querySelectorAll('input[name="qType"]').forEach((el) => {
@@ -101,6 +103,8 @@ const QuestionFormPage = (() => {
       $('qfAnalysis').value = q.analysis || '';
       $('qfAnswer').value = q.answer || '';
       $('qfKnowledge').value = (q.knowledge_points || []).join(', ');
+      $('qfDifficulty').value = q.difficulty || '';
+      $('qfTags').value = (q.tags || []).join(', ');
       const type = q.type === 'short_answer' ? 'short_answer' : 'single_choice';
       setType(type);
       const container = $('qOptionsContainer');
@@ -136,6 +140,10 @@ const QuestionFormPage = (() => {
       type: currentType,
       knowledge_points: $('qfKnowledge').value.split(/[,，]/).map((s) => s.trim()).filter((s) => s)
     };
+    const level = $('qfDifficulty').value;
+    const tags = $('qfTags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    if (level || editor.id !== 'new') payload.difficulty = level ? Number(level) : null;
+    if (tags.length || editor.id !== 'new') payload.tags = [...new Set(tags)];
     if (currentType === 'single_choice') {
       payload.options = collectOptions();
     } else {
