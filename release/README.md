@@ -11,7 +11,7 @@
 ```bash
 make release VIDEOS=/absolute/path/to/videos
 cd release-output
-pkg=ai-question-bank-1.0.0-rc.1-linux-x86_64
+pkg=ai-question-bank-1.0.0-rc.2-linux-x86_64
 sha256sum -c "$pkg.tar.gz.sha256" &&
 tar -xzf "$pkg.tar.gz" &&
 python3 -B ../release/test_package.py "$pkg"
@@ -21,7 +21,7 @@ python3 -B ../release/test_package.py "$pkg"
 
 ## 验收
 
-仓库顶层执行以下命令可在没有视频素材时做 CI 验收。预览目录不会生成可发布的归档。验收使用临时站点和随机凭证，需要本地回环端口及伪终端，不调用外部模型。
+仓库顶层执行以下命令可在没有视频素材时做 CI 验收。预览目录不会生成可发布的归档。验收使用临时站点和随机凭证，需要本地回环端口及伪终端，不调用外部模型。局域网验收需准备 Nginx、iproute2 和本机私有 IPv4 地址。若运行环境跳过局域网用例，发行前请在满足条件的机器上补测。
 
 ```bash
 make -C ai-service install release
@@ -31,4 +31,4 @@ python3 -B release/build.py --preview "$preview"
 python3 -B release/test_package.py "$preview"
 ```
 
-另按仓库贡献规范执行常规回归。升级前后用独立测试实例核验账号、题库、试卷和教师凭据，检查自动快照与恢复后的旧会话失效。部署、恢复与升级不得直接操作开发库。
+另按仓库贡献规范执行常规回归。验证默认仅本机、指定地址局域网和停服切换。在另一台允许的电脑上检查首页、登录和健康接口，确认未允许的来源无法访问，内部路径、AI 和查重服务没有对外开放。升级前后用独立测试实例核验原访问方式、账号、题库、试卷和教师凭据，检查自动快照与恢复后的旧会话失效。部署、恢复与升级不得直接操作开发库。

@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Black-box Linux release check. Run against a trusted, unpacked package."""
 import argparse
-import sqlite3
 import contextlib
 import errno
+import ipaddress
 import json
 import os
 from pathlib import Path
 import pty
 import secrets
 import select
+import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
+from http.client import HTTPConnection
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -71,7 +74,9 @@ def interactive_install(installer, options, username, secret):
             assert secret.encode() not in transcript, 'password appeared on the terminal'
 
     try:
-        for prompt, reply in [('账号：', username), ('数字）：', secret), ('输入密码：', secret)]:
+        answers = [] if '--access' in options else [('访问方式 [1]：', '')]
+        answers.extend([('账号：', username), ('数字）：', secret), ('输入密码：', secret)])
+        for prompt, reply in answers:
             read_until(prompt)
             os.write(fd, (reply + '\n').encode())
         read_until()
@@ -115,6 +120,84 @@ def running(root):
     finally:
         command(ctl, 'stop')
     command(ctl, 'status', success=False)
+
+
+def lan_address():
+    if not shutil.which('ip') or not shutil.which('nginx'):
+        return None
+    networks = [ipaddress.ip_network(s) for s in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')]
+    links = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'up']))
+    for link in links:
+        for addr in link['addr_info']:
+            if any(ipaddress.ip_address(addr['local']) in network for network in networks):
+                return addr['local']
+
+
+def check_lan(installer, root):
+    address = lan_address()
+    if not address:
+        print('SKIP 局域网实测需要 nginx、ip 和已启用的私有 IPv4 地址', flush=True)
+        return
+    options = arguments(root)
+    ctl = root/'bankctl'
+    settings = root/'etc/settings.json'
+    lan = ['--access', 'lan', '--lan-ip', address, '--allow', address + '/32']
+    command(installer, '--check', *options, *lan)
+    for sources in ('private', 'all', '10.0.0.1,192.168.0.0/16', '203.0.113.0/24'):
+        command(installer, '--check', *options, *lan[:-1], sources)
+    for bad in ('all,10.0.0.1', '192.168.1.2/24', '::/0', '10.0.0.1,'):
+        command(installer, '--check', *options, *lan[:-1], bad, success=False)
+    for flag, value in [('--allow', '0.0.0.0/0'), ('--allow', 'bad;'), ('--lan-ip', '0.0.0.0'),
+                        ('--lan-ip', '127.0.0.1'), ('--lan-ip', '203.0.113.1')]:
+        invalid = lan.copy()
+        invalid[invalid.index(flag) + 1] = value
+        command(installer, '--check', *options, *invalid, success=False)
+    assert not root.exists()
+    user = dict(username='站点管理员', password=secrets.token_hex(16) + 'Aa1')
+    interactive_install(installer, options + lan, user['username'], user['password'])
+    cfg = json.loads(settings.read_text())
+    port = cfg['port']
+    url = f'http://{address}:{port}'
+    assert cfg['access'] == 'lan' and cfg['lan_ip'] == address and cfg['allow'] == [address + '/32']
+
+    def not_listening(number):
+        with socket.socket() as sock:
+            sock.settimeout(2)
+            assert sock.connect_ex((address, number)) != 0, f'unexpected LAN listener on {number}'
+
+    with running(root):
+        for number in (cfg['ai_port'], cfg['search_port']):
+            not_listening(number)
+        assert api(url, '/health')['status'] == 'ok'
+        for route in ('/', '/js/app.js'):
+            with HTTP.open(url + route, timeout=5) as response:
+                assert response.headers.get('X-AQB-Access') == 'lan' and response.read(1)
+        for route in ('/internal', '/internal/probe', '/etc/keys.json'):
+            with contextlib.closing(HTTPConnection(address, port, timeout=5)) as conn:
+                conn.request('GET', route)
+                assert conn.getresponse().status in (403, 404), route
+        # The peer address must take priority over a client-supplied forwarding header.
+        with contextlib.closing(HTTPConnection(address, port, source_address=('127.0.0.1', 0), timeout=5)) as conn:
+            conn.request('GET', '/api/v1/health', headers={'X-Forwarded-For': address})
+            assert conn.getresponse().status == 403
+        command(ctl, 'access', '--access', 'local', success=False)
+        command(ctl, 'restart')
+        assert api(url, '/auth/login', body=user)['user']['role'] == 'admin'
+    not_listening(port)
+    previous = settings.read_bytes()
+    command(ctl, 'access', *lan, '--nginx', '/missing/nginx', success=False)
+    assert settings.read_bytes() == previous
+    command(ctl, 'access', '--access', 'local')
+    with running(root) as local:
+        not_listening(port)
+        assert api(local, '/auth/login', body=user)['user']['role'] == 'admin'
+    command(ctl, 'access', *lan)
+    with running(root):
+        assert api(url, '/health')['status'] == 'ok'
+        conf, = (root/'run').glob('nginx-*/nginx.conf')
+        assert f'listen {address}:{port};' in conf.read_text()
+    not_listening(port)
+    print('PASS 局域网安装、来源限制、内部接口隔离、重启和停服切换访问模式', flush=True)
 
 
 def check(package, work):
@@ -164,10 +247,15 @@ def check(package, work):
 
     settings = root/'etc/settings.json'
     previous = settings.read_bytes()
+    assert json.loads(previous)['access'] == 'local'
     for key, value in [('student_daily_limit', True), ('micro_cny_per_token', 1.2)]:
         settings.write_text(json.dumps({**json.loads(previous), key: value}))
         command(ctl, 'verify', success=False)
-    settings.write_bytes(previous)
+    # Installations prior to LAN support have no network settings.
+    legacy = json.loads(previous)
+    for key in ('access', 'lan_ip', 'allow', 'nginx'):
+        legacy.pop(key, None)
+    settings.write_text(json.dumps(legacy))
     command(installer, '--upgrade', '--check', *options)
     original_db = db.read_bytes()
     command(installer, *options, success=False)
@@ -229,6 +317,7 @@ def check(package, work):
     command(*restore, '--keys', wrong, success=False)
     assert not copy.exists()
     command(*restore, '--keys', keys)
+    assert json.loads((copy/'etc/settings.json').read_text())['access'] == 'local'
     # Validate the primary file alone before first launch or a WAL replay.
     with contextlib.closing(sqlite3.connect((copy/'data/bank.db').as_uri() + '?immutable=1', uri=True)) as db:
         assert db.execute('SELECT COUNT(*) FROM sessions').fetchone() == (0,)
@@ -242,6 +331,7 @@ def check(package, work):
                 data = path.read_bytes()
                 assert all(s.encode() not in data for s in (*passwords.values(), fake_key))
     print('PASS 错误主密钥拒绝、异目录恢复、旧令牌失效、三个角色重新登录与教师凭据校验', flush=True)
+    check_lan(installer, work/'LAN site')
 
 
 if __name__ == '__main__':

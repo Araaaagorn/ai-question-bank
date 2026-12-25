@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.0.0-rc.1'
+VERSION = '1.0.0-rc.2'
 NAME = f'ai-question-bank-{VERSION}-linux-x86_64'
 VIDEOS = ('01-install.mp4', '02-usage.mp4')
 
@@ -28,6 +28,7 @@ def digest(path):
 
 def populate(stage, videos):
     sources = {
+        'network_access.py': 'release/network_access.py',
         'bankctl': 'release/bankctl', 'install.sh':'release/install.sh',
         'bin/bank-server':'server/ai-question-bank-release',
         'bin/credential-check':'server/credential-check',

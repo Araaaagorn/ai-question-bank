@@ -24,6 +24,10 @@ import time
 import warnings
 
 HERE = Path(__file__).resolve().parent
+# Isolated Python mode omits the script directory, including through current/.
+sys.path.insert(0, str(HERE))
+import network_access as network
+
 LOCAL = '127.0.0.1'
 BASE = dict(LANG='C.UTF-8', PATH='/usr/local/bin:/usr/bin:/bin')
 KEY_ID = 'installation-1'
@@ -248,6 +252,8 @@ def install(args):
     require(not root.is_symlink(), '安装路径不能是软链接')
     root = root.resolve()
     if args.upgrade:
+        require(all(getattr(args, k) is None for k in network.FIELDS),
+                '升级保留原访问方式。如需更改，请先停止服务并运行 bankctl access。')
         require(not args.restore and not args.keys and not args.settings, '升级与恢复不能同时使用')
         settings, keys = config(root)
         system_check(HERE, settings['node'])
@@ -273,8 +279,10 @@ def install(args):
     if args.settings:
         for k in ('student_daily_limit', 'micro_cny_per_token', 'donations'):
             opts[k] = read_json(args.settings)[k]
+    opts.update(network.select(args, prompt=not args.check and not args.restore))
     check_quotas(opts)
     checked_ports(opts, True)
+    network.preflight(opts)
     if args.check:
         print('安装文件、依赖和端口检查通过。')
         return
@@ -307,17 +315,18 @@ def install(args):
             raise OSError(ctypes.get_errno(), '不能发布到安装目录，目标可能已存在')
     print('安装完成，数据和密钥已独立保存。' if not args.restore else '快照已恢复，原会话已注销。')
     print('安装目录', root)
-    print('在安装目录执行 ./bankctl start，再访问', f'http://{LOCAL}:{opts["port"]}/')
+    print('在安装目录执行 ./bankctl start，再访问', network.addresses(opts))
 
 
 
-def health(port, route='/health', token=None):
-    connection = http.client.HTTPConnection(LOCAL, port, timeout=.9)
+def health(port, route='/health', token=None, host=LOCAL):
+    connection = http.client.HTTPConnection(host, port, timeout=.9)
     try:
         headers = {'Authorization': 'Bearer '+token} if token else {}
         connection.request('GET', route, headers=headers)
         resp = connection.getresponse()
-        return resp.status == 200 and json.load(resp).get('status') == 'ok'
+        return (resp.status == 200 and (host == LOCAL or resp.getheader('X-AQB-Access') == 'lan')
+                and json.load(resp).get('status') == 'ok')
     except (OSError, http.client.HTTPException, ValueError):
         return False
     finally:
@@ -325,8 +334,11 @@ def health(port, route='/health', token=None):
 
 
 def endpoints(settings, keys):
-    return [(settings['ai_port'],), (settings['search_port'], '/health', keys['search']),
-            (settings['port'], '/api/v1/health')]
+    checks = [(settings['ai_port'],), (settings['search_port'], '/health', keys['search']),
+              (settings['port'], '/api/v1/health')]
+    if network.lan(settings):
+        checks.append((settings['port'], '/api/v1/health', None, settings['lan_ip']))
+    return checks
 
 
 def serve(root, app, settings, keys):
@@ -358,7 +370,10 @@ def serve(root, app, settings, keys):
         (PY + [app/'scripts/duplicate_search.py', '--port', str(settings['search_port'])],
          dict(BASE, AI_DUPLICATE_TOKEN=keys['search'])),
         ([app/'bin/bank-server'], backend_env(root, app, settings, keys))]
-    with exclusive(root), socket.socket(socket.AF_UNIX) as control:
+    with exclusive(root), socket.socket(socket.AF_UNIX) as control, network.proxy(settings, root/'run') as proxy:
+        require(read_json(root/'etc/settings.json') == settings, '配置已变化，请重试')
+        if proxy:
+            commands.append((proxy, BASE))
         require((root/'current').resolve() == app, '安装版本已变化，请重试')
         Path(CONTROL).unlink(missing_ok=True)
         try:
@@ -380,7 +395,7 @@ def serve(root, app, settings, keys):
             control.bind(CONTROL)
             control.listen(4)
             control.settimeout(.5)
-            print(f"已启动 http://{LOCAL}:{settings['port']}/", flush=True)
+            print('已启动', network.addresses(settings), flush=True)
             while not stopping:
                 require(all(p.poll() is None for p in children), '子服务退出，正在停止该实例')
                 try:
@@ -460,6 +475,8 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     init = sub.add_parser('install', help='通过 install.sh 全新安装、升级或恢复')
     init.add_argument('--prefix', type=Path, default=Path.home()/'.local/share/ai-question-bank-app')
+    network.arguments(init)
+    network.arguments(sub.add_parser('access', help='停服后切换访问方式'))
     init.add_argument('--node')
     init.add_argument('--port', type=int, default=8000)
     init.add_argument('--ai-port', type=int, default=8001)
@@ -490,6 +507,21 @@ def main():
         if args.command == 'stop':
             return
     settings, keys = config(root)
+    if args.command == 'access':
+        with exclusive(root):
+            require((root/'current').resolve() == HERE, '安装版本已变化，请重试')
+            settings, _ = config(root)
+            for k in network.FIELDS:
+                settings.pop(k, None)
+            settings.update(network.select(args, prompt=True))
+            checked_ports(settings, True)
+            network.preflight(settings)
+            with tempfile.TemporaryDirectory(dir=root/'etc') as temp:
+                tmp = Path(temp)/'settings.json'
+                write_json(tmp, settings)
+                tmp.replace(root/'etc/settings.json')
+        print('访问方式已保存。执行 ./bankctl start 后访问', network.addresses(settings))
+        return
     if args.command == 'run':
         return serve(root, HERE, settings, keys)
     if args.command == 'backup':
@@ -497,16 +529,22 @@ def main():
     if args.command == 'verify':
         manifest(HERE)
         system_check(HERE, settings['node'])
+        with network.proxy(settings):
+            pass
         verify_site(root, HERE, settings, keys)
         print('文件与数据库完整性通过。')
         return
     if args.command in ('start', 'restart'):
+        if not control_request():
+            network.preflight(settings)
         start(root)
     if not control_request():
         print('服务未运行。')
         return 3
     require(all(health(*probe) for probe in endpoints(settings, keys)), '服务未全部就绪，请检查日志。')
-    print(f"题库、AI 与查重服务正常  http://{LOCAL}:{settings['port']}/")
+    print('题库、AI 与查重服务正常。', network.addresses(settings))
+    if network.lan(settings):
+        print('局域网代理正常，允许来源', ', '.join(settings['allow']))
 
 
 if __name__ == '__main__':

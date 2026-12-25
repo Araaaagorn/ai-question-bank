@@ -47,7 +47,11 @@ def main():
         rules=rules.replace('/etc/nginx/proxy_params_common.conf',str(ROOT/'deploy/nginx/proxy_params_common.conf'))
         config=tmp/'nginx.conf'
         config.write_text(f'worker_processes 1;\npid {tmp}/nginx.pid;\nerror_log {tmp}/error.log;\nevents {{ worker_connections 64; }}\nhttp {{\naccess_log off;\nclient_body_temp_path {tmp}/client;\nproxy_temp_path {tmp}/proxy;\nfastcgi_temp_path {tmp}/fastcgi;\nuwsgi_temp_path {tmp}/uwsgi;\nscgi_temp_path {tmp}/scgi;\n'+rules+'\n}\n',encoding='utf-8')
-        command=[binary,'-e',str(tmp/'bootstrap.log'),'-p',str(tmp),'-c',str(config)]
+        # Ubuntu 22.04 ships nginx 1.18, which predates the -e flag.
+        command=[binary,'-p',str(tmp),'-c',str(config)]
+        usage=subprocess.run([binary,'-h'],capture_output=True,timeout=5)
+        if b'-e filename' in usage.stdout+usage.stderr:
+            command.extend(['-e',str(tmp/'bootstrap.log')])
         checked=subprocess.run([*command,'-t'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         assert checked.returncode==0,checked.stderr.decode(errors='replace')
         log=open(tmp/'process.log','wb')
