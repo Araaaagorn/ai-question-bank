@@ -117,31 +117,43 @@ int release_init_admin(const char *path) {
     return rc;
 }
 
-/* 普通启动不建库、不重置账号。启动前验证路径、版本、核心表和可用管理员，
- * 避免服务目录变化或挂载丢失时错误地从空库继续运行。 */
-static int initialized(const char *path) {
+/* 只检查安装事务已建好的表，其他模块在首次启动时才建表。
+ * 所有检查使用同一快照。校验失败时不得初始化或重建缺失的表。 */
+static int initialized(const AppConfig *cfg, int read_only) {
     sqlite3 *db = NULL;
     sqlite3_stmt *st = NULL;
     const char *sql =
-        "SELECT 1 FROM aqb_install WHERE version=1"
-        " AND EXISTS(SELECT 1 FROM users r JOIN users h ON r.key_name=h.key_name"
-        " JOIN users s ON r.key_name=s.key_name"
-        " WHERE r.value_name='role' AND r.value='admin'"
-        " AND h.value_name='password_hash' AND h.value GLOB '$argon2id$*'"
-        " AND s.value_name='status' AND s.value='active')"
+        "SELECT 1 FROM aqb_install WHERE version=1 AND (SELECT COUNT(*) FROM aqb_install)=1"
+        " AND (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ("
+        " 'aqb_install','kv_tables','users','qdata','counters','teacher_ai_credentials',"
+        " 'teacher_ai_usage','teacher_ai_charges','teacher_ai_audit','ai_quota_limits',"
+        " 'ai_donations','ai_quota_debits'))=12"
         " AND (SELECT COUNT(*) FROM kv_tables WHERE namespace IN ('users','qdata'))=2"
-        " AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='qdata')";
-    int ok = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL)
-                  == SQLITE_OK && sqlite3_db_readonly(db, "main") == 0 &&
+        " AND EXISTS(SELECT 1 FROM users r JOIN users h ON r.key_name=h.key_name"
+        " JOIN users s ON r.key_name=s.key_name JOIN users i ON r.key_name=i.key_name"
+        " WHERE r.value_name='role' AND r.value='admin' AND r.key_name<>''"
+        " AND h.value_name='password_hash' AND h.value GLOB '$argon2id$v=*$m=*,t=*,p=*$?*$?*'"
+        " AND s.value_name='status' AND s.value='active'"
+        " AND i.value_name='id' AND CAST(i.value AS INTEGER) BETWEEN 1 AND 2147483647"
+        " AND i.value=CAST(CAST(i.value AS INTEGER) AS TEXT)"
+        " AND (SELECT COUNT(*) FROM users u WHERE u.value_name='id' AND u.value=i.value)=1)";
+    int flags = read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
+    int ok = sqlite3_open_v2(cfg->db_path, &db, flags | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK &&
+             sqlite3_db_readonly(db, "main") == read_only &&
              sqlite3_busy_timeout(db, 5000) == SQLITE_OK &&
+             sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK &&
              sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
              sqlite3_step(st) == SQLITE_ROW;
     sqlite3_finalize(st);
+    if (ok && teacher_api_verify_all(cfg, db) < 0) {
+        fprintf(stderr, "教师凭证校验失败，请检查原加密主密钥与数据库是否匹配。\n");
+        ok = 0;
+    }
     sqlite3_close(db);
     return ok;
 }
 
-int release_validate(const AppConfig *cfg) {
+int release_validate(const AppConfig *cfg, int read_only) {
     if (cfg->db_path[0] != '/' || cfg->web_root[0] != '/') {
         fprintf(stderr, "请显式指定 DATABASE_PATH 和 WEB_ROOT 的绝对路径。\n");
         return -1;
@@ -163,7 +175,7 @@ int release_validate(const AppConfig *cfg) {
     int ok = web && data && stat(web, &st) == 0 && S_ISDIR(st.st_mode) &&
              strcmp(web, "/") &&
              (strncmp(web, data, strlen(web)) || data[strlen(web)] != '/') &&
-             lstat(cfg->db_path, &st) == 0 && S_ISREG(st.st_mode) && initialized(cfg->db_path);
+             lstat(cfg->db_path, &st) == 0 && S_ISREG(st.st_mode) && initialized(cfg, read_only);
     free(web);
     free(data);
     if (!ok)

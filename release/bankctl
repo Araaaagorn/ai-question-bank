@@ -224,8 +224,6 @@ def restore(stage, app, bundle, keys, opts):
                            '--credential-check', app/'bin/credential-check'],
                    env=backend_env(stage, app, opts, keys), cwd=stage, check=True)
     database = destination/'database.sqlite3'
-    with contextlib.closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
-        require(db.execute('SELECT version FROM aqb_install').fetchall() == [(1,)], '快照不属于兼容的正式版')
     database.rename(stage/'data/bank.db')
     cfg = read_json(destination/'platform.json')
     current = cfg.get('duplicate_search') or {}
@@ -236,13 +234,19 @@ def restore(stage, app, bundle, keys, opts):
     shutil.rmtree(destination)
 
 
+def check_database(root, app, settings, keys):
+    # Use the target binary's startup checks without running migrations or opening a port.
+    subprocess.run([app/'bin/bank-server', '--check-database'], cwd=root,
+                   env=backend_env(root, app, settings, keys), check=True)
+
+
 def verify_site(root, app, settings, keys):
+    with network.proxy(settings):
+        pass
     with contextlib.closing(sqlite3.connect((root/'data/bank.db').as_uri()+'?mode=ro', uri=True)) as db:
         require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], '数据库完整性失败')
-        require(db.execute('SELECT version FROM aqb_install').fetchall() == [(1,)], '数据库版本不匹配')
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='teacher_ai_credentials'").fetchone():
-            subprocess.run([app/'bin/credential-check',root/'data/bank.db'],
-                           env=backend_env(root, app, settings, keys), check=True)
+        require(db.execute('PRAGMA foreign_key_check').fetchone() is None, '数据库外键校验失败')
+    check_database(root, app, settings, keys)
 
 
 def install(args):
@@ -261,6 +265,7 @@ def install(args):
             verify_site(root, HERE, settings, keys)
             return
         with exclusive(root):
+            settings, keys = config(root)
             verify_site(root, HERE, settings, keys)
             old = (root / 'current').resolve(strict=True)
             target = copy_version(root, meta)
@@ -309,6 +314,7 @@ def install(args):
         write_json(stage/'etc/settings.json', opts)
         write_json(stage/'etc/keys.json', keys)
         config(stage)
+        check_database(stage, target, opts, keys)
         # Linux renameat2(RENAME_NOREPLACE) guarantees two simultaneous installs cannot replace one another.
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(root), 1):
@@ -525,12 +531,11 @@ def main():
     if args.command == 'run':
         return serve(root, HERE, settings, keys)
     if args.command == 'backup':
+        check_database(root, HERE, settings, keys)
         return snapshot(root, HERE, dest or root/'backups'/time.strftime('%Y%m%d-%H%M%S'))
     if args.command == 'verify':
         manifest(HERE)
         system_check(HERE, settings['node'])
-        with network.proxy(settings):
-            pass
         verify_site(root, HERE, settings, keys)
         print('文件与数据库完整性通过。')
         return

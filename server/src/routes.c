@@ -1818,12 +1818,14 @@ enum MHD_Result route_chat_prepare(struct MHD_Connection *conn, const char *url,
         int verdict=safety_input ? ai_moderate(safety_input,"chat",&safety) : -1;
         free(safety_input); cJSON_Delete(safety);
         if (config_status!=200 || verdict!=0) {
+            cJSON_Delete(history); free(owned_message);
             cJSON_Delete(parameters); cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
             return chat_error(conn,config_status!=200 ? (unsigned)config_status : verdict<0 ? 503 : 422,
                 config_status!=200 ? parameter_error : verdict<0 ? "MODERATION_UNAVAILABLE" : verdict==1 ? "CONTENT_FLAGGED" : "CONTENT_BLOCKED",
                 "AI配置或内容检查未通过");
         }
         if (cJSON_GetObjectItemCaseSensitive(parameters,"cost_models")) {
+            cJSON_Delete(history); free(owned_message);
             cJSON_Delete(parameters); cJSON_Delete(request); cJSON_Delete(source); cJSON_Delete(input);
             return chat_error(conn,503,"AI_COST_ROUTING_REQUIRES_STREAMS","成本选模须启用持久化队列");
         }

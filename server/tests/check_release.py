@@ -39,6 +39,12 @@ def cannot_start(root, env, **overrides):
     assert result.returncode == 1, '未拒绝异常的正式版配置或数据库'
 
 
+def check_database(root, env, expect=0, **overrides):
+    result = subprocess.run([BINARY, '--check-database'], cwd=root, env={**env, **overrides},
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert result.returncode == expect, (result.returncode, result.stderr.decode())
+
+
 def api(base, path, token=None, body=None, expect=200, method=None):
     headers = {'Content-Type': 'application/json'}
     if token:
@@ -113,6 +119,7 @@ def check(root):
     test_key = secrets.token_hex(24)
     cannot_start(root, env)
     cannot_start(root, env, DATABASE_PATH='bank.db')
+    check_database(root, env, 1)
     assert not db.exists()
     for name, secret in (('', first), (' ' + owner, first), ('字' * 51, first),
                          (owner, first[:5]), (owner, 'x' * 512 + '0'), (owner, 'x' * 15),
@@ -137,6 +144,24 @@ def check(root):
         assert connection.execute("SELECT key_name,value FROM users WHERE value_name='role'").fetchall() == [(owner, 'admin')]
         assert connection.execute("SELECT value FROM users WHERE value_name='password_hash'").fetchone()[0].startswith('$argon2id$')
         assert connection.execute('SELECT COUNT(*) FROM qdata').fetchone()[0] == 0
+    initial = db.read_bytes()
+    check_database(root, env)
+    assert db.read_bytes() == initial  # 尚未首次启动，不能建业务表或变更日志模式。
+    invalid = root / 'invalid.db'
+    for sql in ("INSERT INTO aqb_install VALUES(2)", "DROP TABLE qdata",
+                "DROP TABLE teacher_ai_credentials", "DROP TABLE ai_quota_debits",
+                "DELETE FROM kv_tables WHERE namespace='users'",
+                "UPDATE users SET value='disabled' WHERE value_name='status'",
+                "DELETE FROM users WHERE value_name='id'",
+                "UPDATE users SET value='$argon2id$' WHERE value_name='password_hash'"):
+        invalid.write_bytes(initial)
+        with closing(sqlite3.connect(invalid)) as connection, connection:
+            connection.execute(sql)
+        damaged = invalid.read_bytes()
+        check_database(root, env, 1, DATABASE_PATH=str(invalid))
+        cannot_start(root, env, DATABASE_PATH=str(invalid))
+        assert invalid.read_bytes() == damaged
+    print('PASS 只读预检与启动一致拒绝异常版本、核心表缺失和无有效管理员的数据库')
     cannot_start(root, env, WEB_ROOT=str(root))
     cannot_start(root, env, AI_SERVICE_TOKEN='')
     cannot_start(root, env, AI_KEY_ENCRYPTION_KEY='')
@@ -158,6 +183,8 @@ def check(root):
         token = login(url, '教研组长', teacher_pw, 'teacher')
         metadata = api(url, '/teacher/ai-api', token, {'api_key': test_key}, method='PUT')['api']
         assert metadata['configured'] and metadata['masked_key'].endswith(test_key[-4:])
+        check_database(root, env, PORT=url.rsplit(':', 1)[1])
+        check_database(root, env, 1, AI_KEY_ENCRYPTION_KEY=secrets.token_hex(32))
         question = {'content': '持久化回归', 'type': 'short_answer', 'answer': '保存',
                     'analysis': '停机后重新读取', 'knowledge_points': ['存储'], 'options': []}
         saved = api(url, '/questions', token, question, expect=201)['question']

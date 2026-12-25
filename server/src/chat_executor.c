@@ -439,6 +439,13 @@ static void *run_io(void *argument) {
     }
 }
 
+static int is_stopping(ChatExecutor *executor) {
+    pthread_mutex_lock(&executor->lock);
+    int stop = executor->stopping;
+    pthread_mutex_unlock(&executor->lock);
+    return stop;
+}
+
 /* C2：关闭页面后的兜底对账。
  * 任务终态只依赖 Pi 的 job_id：定期扫"超过 5 秒仍未回写"的 user 节点，
  * 用 GET /internal/v1/jobs/{id} 取回真实终态补写，绝不重新提交模型。
@@ -464,7 +471,9 @@ static void reconcile_once(ChatExecutor *executor) {
         }
         sqlite3_finalize(st);
     }
-    for (int i = 0; i < count; i++) {
+    /* 网络请求期间归还数据库连接，停服后不再启动下一项。 */
+    db_release(db);
+    for (int i = 0; i < count && !is_stopping(executor); i++) {
         char path[128];
         snprintf(path, sizeof(path), "/internal/v1/jobs/%.36s", jobs[i]);
         char *json = NULL;
@@ -472,15 +481,30 @@ static void reconcile_once(ChatExecutor *executor) {
         cJSON *body = json != NULL ? cJSON_Parse(json) : NULL;
         cJSON *state = cJSON_GetObjectItemCaseSensitive(body, "status");
         cJSON *reply = cJSON_GetObjectItemCaseSensitive(body, "reply");
-        if (status == 200 && cJSON_IsString(state))
-            conversation_settle(db, jobs[i], state->valuestring,
-                                cJSON_IsString(reply) ? reply->valuestring : NULL);
-        else if (status == 404)
-            conversation_expire(db, jobs[i]);
+        const char *job = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "job_id"));
+        if (status == 200 && job && !strcmp(job, jobs[i]) && cJSON_IsString(state)) {
+            /* 与前台 GET 一致，以已绑定的任务号和提交人更新原扣次。
+             * 写入异常时保留 pending，下轮继续读取，不重发模型请求。 */
+            db = db_acquire();
+            if (db) {
+                if (quota_receipt(db, 0, owners[i], jobs[i],
+                                  cJSON_GetObjectItemCaseSensitive(body, "usage")))
+                    fprintf(stderr, "[chat-executor] quota_receipt_failed\n");
+                else
+                    conversation_settle(db, jobs[i], state->valuestring,
+                                        cJSON_IsString(reply) ? reply->valuestring : NULL);
+                db_release(db);
+            }
+        } else if (status == 404) {
+            db = db_acquire();
+            if (db) {
+                conversation_expire(db, jobs[i]);
+                db_release(db);
+            }
+        }
         cJSON_Delete(body);
         free(json);
     }
-    db_release(db);
 }
 
 static void *run_reconciler(void *argument) {
@@ -489,10 +513,7 @@ static void *run_reconciler(void *argument) {
         for (int slice = 0; slice < 4; slice++) {
             struct timespec pause = {0, 500 * 1000 * 1000};
             nanosleep(&pause, NULL);
-            pthread_mutex_lock(&executor->lock);
-            int stop = executor->stopping;
-            pthread_mutex_unlock(&executor->lock);
-            if (stop) return NULL;
+            if (is_stopping(executor)) return NULL;
         }
         reconcile_once(executor);
     }
@@ -531,7 +552,12 @@ ChatExecutor *chat_executor_start(const AppConfig *cfg) {
         ++executor->worker_count;
     }
     if (pthread_create(&executor->io_thread, NULL, run_io, executor)) goto failure;
-    if (pthread_create(&executor->reconciler, NULL, run_reconciler, executor)) goto failure;
+    if (pthread_create(&executor->reconciler, NULL, run_reconciler, executor)) {
+        /* I/O 线程已在使用 multi 和互斥锁，先沿正常停机路径唤醒并回收。 */
+        chat_executor_stop(executor);
+        chat_executor_free(executor);
+        return NULL;
+    }
     executor->reconciler_started = 1;
     ai_client_async_capacity((unsigned int)cfg->ai_proxy_concurrency);
     return executor;

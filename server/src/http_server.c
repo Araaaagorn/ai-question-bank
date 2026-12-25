@@ -216,6 +216,7 @@ static enum MHD_Result request_handler(void *cls, struct MHD_Connection *conn,
                 fprintf(stderr, "[chat-executor] refund_failed\n");
             if (request.payload) OPENSSL_cleanse(request.payload, strlen(request.payload));
             cJSON_free(request.payload);
+            free(request.message);
             db_release(ctx->db);
             ctx->db = NULL;
             return proxy_response(conn, 503,

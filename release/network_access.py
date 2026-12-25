@@ -209,6 +209,7 @@ http {{
 @contextlib.contextmanager
 def proxy(settings, directory=None):
     if not lan(settings):
+        validate(settings)
         yield None
         return
     config = proxy_config(settings)

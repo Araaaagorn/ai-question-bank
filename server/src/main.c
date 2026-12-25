@@ -40,8 +40,9 @@ int main(int argc, char **argv) {
     umask(0077);
     if (argc == 2 && strcmp(argv[1], "--init-admin") == 0)
         return release_init_admin(getenv("DATABASE_PATH"));
-    if (argc != 1) {
-        fprintf(stderr, "用法：ai-question-bank-server [--init-admin]\n");
+    int check_database = argc == 2 && !strcmp(argv[1], "--check-database");
+    if (argc != 1 && !check_database) {
+        fprintf(stderr, "用法：ai-question-bank-server [--init-admin | --check-database]\n");
         return 2;
     }
 #else
@@ -50,7 +51,8 @@ int main(int argc, char **argv) {
 #endif
     AppConfig cfg = config_load();
 #ifdef AQB_RELEASE
-    if (release_validate(&cfg)) return 1;
+    if (release_validate(&cfg, check_database)) return 1;
+    if (check_database) return 0;
 #else
     int rc = db_init(cfg.db_path);
     if (rc != 0) {
@@ -113,12 +115,6 @@ int main(int argc, char **argv) {
         db_release(db); db_pool_close(); return 1;
     }
 
-#ifdef AQB_RELEASE
-    if (teacher_api_verify_all(&cfg, db) < 0) {
-        fprintf(stderr, "教师凭证校验失败，请检查原加密主密钥与数据库是否匹配。\n");
-        db_release(db); db_pool_close(); return 1;
-    }
-#endif
     if (submissions_init(db) != 0) {
         fprintf(stderr, "投稿存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;

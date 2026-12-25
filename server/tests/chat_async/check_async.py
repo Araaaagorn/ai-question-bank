@@ -30,6 +30,8 @@ class Pi(ThreadingHTTPServer):
         self.condition = threading.Condition()
         self.release = threading.Event()
         self.calls = []
+        self.jobs = {}
+        self.polling = threading.Event()
         self.active = 0
         self.peak = 0
         self.accepted = 0
@@ -57,6 +59,23 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             pass
 
+    def do_GET(self):
+        pi = self.server
+        assert self.headers['Authorization'] == 'Bearer ' + pi.token
+        job = self.path.rsplit('/', 1)[1]
+        queued, owner = pi.jobs[job]
+        assert self.headers['X-User-Id'] == str(owner)
+        pi.polling.set()
+        pi.release.wait(5)
+        body = dict(queued, status='succeeded', reply='5', model='test',
+                    usage={'input_tokens': owner + 30, 'output_tokens': 7})
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.headers['Authorization'] == 'Bearer ' + self.server.token
@@ -82,6 +101,8 @@ class Handler(BaseHTTPRequestHandler):
                 status, body = 503, {'error': 'busy', 'code': 'AI_BUSY'}
             if message == 'auth':
                 status, body = 401, {'error': 'private service credentials', 'code': 'UNAUTHORIZED'}
+            if status == 202:
+                pi.jobs[body['job_id']] = (body, payload['user_id'])
             raw = b'bad upstream JSON' if message == 'invalid' else json.dumps(body).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
@@ -110,7 +131,7 @@ class Fixture:
         self.db = self.path / 'c.db'
         self.fake_key = 'fake-key-' + secrets.token_hex(24)
         env = {
-            **os.environ, 'AQB_SKIP_ENV_FILE': '1', 'PORT': str(port),
+            **os.environ, 'AQB_SKIP_ENV_FILE': '1', 'PORT': str(port), 'BIND_ADDRESS': '127.0.0.1',
             'DATABASE_PATH': str(self.db), 'WEB_ROOT': str(repo / 'web'),
             'AI_ROUTING_MODE': 'teacher', 'AI_SERVICE_TOKEN': self.pi.token,
             'AI_SERVICE_URL': 'http://127.0.0.1:' + str(self.pi.server_port),
@@ -310,8 +331,49 @@ def completion_stress():
         fixture.close()
 
 
+def abandoned_receipts():
+    fixture = Fixture(budget=3000)
+    try:
+        jobs = []
+        for token in (fixture.student, fixture.teacher):
+            code, result = fixture.request('/api/v1/chat', 'POST', {
+                'question_id': fixture.question, 'message': 'leave',
+            }, token)
+            assert code == 202
+            jobs.append(result['job_id'])
+        # Skip the age threshold without polling the public chat API.
+        with sqlite3.connect(fixture.db) as db:
+            db.execute("UPDATE conversation_nodes SET created_at=created_at-10")
+        assert fixture.pi.polling.wait(5)
+        try:
+            # The mock GET is blocked while our only DB connection serves health.
+            assert fixture.request('/api/v1/health')[0] == 200
+        finally:
+            fixture.pi.release.set()
+        with sqlite3.connect(fixture.db) as db:
+            for _ in range(100):
+                rows = db.execute("SELECT d.job_id,c.student_id,c.teacher_id,d.input_tokens,d.output_tokens "
+                                  "FROM ai_quota_debits d JOIN teacher_ai_charges c ON c.id=d.charge_id "
+                                  "JOIN conversation_nodes n ON n.job_id=d.job_id AND n.role='assistant' "
+                                  "WHERE c.released=0 ORDER BY c.id").fetchall()
+                if len(rows) == 2:
+                    break
+                time.sleep(.05)
+        teacher = fixture.pi.jobs[jobs[1]][1]
+        expected = []
+        for job in jobs:
+            owner = fixture.pi.jobs[job][1]
+            expected.append((job, owner, teacher, 30 + owner, 7))
+        assert rows == expected, (rows, expected)
+        assert fixture.used() == 1 and len(fixture.pi.calls) == 2
+        print('PASS reconciliation: abandoned student and teacher jobs settle original usage without recharging')
+    finally:
+        fixture.close()
+
+
 if __name__ == '__main__':
     multiplex()
     completion_stress()
     bounded_shutdown()
     deadline_and_disconnect()
+    abandoned_receipts()

@@ -200,6 +200,43 @@ def check_lan(installer, root):
     print('PASS 局域网安装、来源限制、内部接口隔离、重启和停服切换访问模式', flush=True)
 
 
+def check_incomplete_site(package, work):
+    """SQLite integrity alone cannot tell whether the application can start."""
+    root, restored = work/'incomplete', work/'incomplete restore'
+    installer = package/'install.sh'
+    options = arguments(root)
+    interactive_install(installer, options, '独立测试管理员', secrets.token_hex(16) + 'Aa1')
+    ctl, db = root/'bankctl', root/'data/bank.db'
+    settings, keys = root/'etc/settings.json', root/'etc/keys.json'
+    original = settings.read_bytes()
+    settings.write_text(json.dumps({**json.loads(original), 'access': 'unknown'}))
+    command(ctl, 'verify', success=False)
+    command(installer, '--upgrade', '--check', *options, success=False)
+    settings.write_bytes(original)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('DROP TABLE qdata')
+        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+    current = (root/'current').readlink()
+    before = db.read_bytes()
+    command(ctl, 'verify', success=False)
+    command(ctl, 'backup', work/'invalid backup', success=False)
+    command(installer, '--upgrade', '--check', *options, success=False)
+    command(installer, '--upgrade', *options, success=False)
+    assert not (work/'invalid backup').exists() and not any((root/'backups').iterdir())
+    assert (root/'current').readlink() == current and db.read_bytes() == before
+
+    # A legacy backup can be authentic and intact but missing a required table.
+    backup = work/'legacy incomplete'
+    env = dict(ENV, AI_KEY_ENCRYPTION_KEY=json.loads(keys.read_bytes())['master'],
+               AI_MASTER_KEY_ID='installation-1', AI_PLATFORM_CONFIG_FILE=str(root/'etc/platform.json'))
+    subprocess.run(['python3', '-EsB', package/'scripts/ai_backup.py', '--database', db,
+                    '--output', backup, '--credential-check', package/'bin/credential-check'],
+                   env=env, capture_output=True, check=True, timeout=90)
+    command(installer, *arguments(restored), '--restore', backup, '--keys', keys, success=False)
+    assert not restored.exists()
+    print('PASS 访问配置错误、核心表缺失及不完整旧快照均被拒绝，原站点和版本保持不变', flush=True)
+
+
 def check(package, work):
     installer = package/'install.sh'
     root, copy, snapshot = work/'first site', work/'restored site', work/'snapshot'
@@ -331,6 +368,7 @@ def check(package, work):
                 data = path.read_bytes()
                 assert all(s.encode() not in data for s in (*passwords.values(), fake_key))
     print('PASS 错误主密钥拒绝、异目录恢复、旧令牌失效、三个角色重新登录与教师凭据校验', flush=True)
+    check_incomplete_site(package, work)
     check_lan(installer, work/'LAN site')
 
 

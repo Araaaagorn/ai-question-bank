@@ -18,6 +18,23 @@ const ExamFormPage = (() => {
   let items = [];      // [{ question_id, score }]
   let bank = [];       // 题库缓存（GET /questions）
 
+  // 每次打开或重试都使用新的对象，同一试卷再次打开也不能接收旧响应。
+  let view = null;
+  function active(state) {
+    return state && state === view && state.token === API.getToken() &&
+      state.hash === window.location.hash && !$('page-exam-form').classList.contains('hidden');
+  }
+
+  function ready() {
+    return active(view) && view.ready && isEditor();
+  }
+
+  function lockForm() {
+    ['examName','examDescription','examSaveBtn','examAddSelect','examAddScore','examAddBtn',
+      'examArrangeSaveBtn','examStatusBtn','examDeleteBtn'].forEach(id => { $(id).disabled = true; });
+    $('examArrangeList').querySelectorAll('button, input').forEach(el => { el.disabled = true; });
+  }
+
   function isEditor() {
     const user = API.getUser();
     return !!user && (user.role === 'teacher' || user.role === 'admin');
@@ -37,15 +54,16 @@ const ExamFormPage = (() => {
     $('page-exam-form').classList.remove('hidden');
 
     /* 先复位状态：非法 id 提前返回时也不残留上一份试卷 */
+    view = null;
     exam = null;
     items = [];
     bank = [];
     if (param === 'new') {
       examId = null;
     } else {
-      const id = parseInt(param, 10);
+      const id = Number(param);
       /* 空参数或非法 id 不应请求 /exams/NaN，直接回试卷列表 */
-      if (!isFinite(id) || id <= 0) {
+      if (!/^[1-9]\d*$/.test(param) || !Number.isSafeInteger(id)) {
         navigate('#exams');
         return;
       }
@@ -59,26 +77,30 @@ const ExamFormPage = (() => {
     $('examAddSelect').innerHTML = '';
 
     if (!isEditor()) {
+      lockForm();
       $('examFormLoading').classList.add('hidden');
       $('examFormErrorText').textContent = '仅教师或管理员可以编辑试卷';
       $('examFormError').classList.remove('hidden');
       return;
     }
-    load();
+    return load();
   }
 
   async function load() {
+    if (!isEditor()) return;
+    const state = view = { token: API.getToken(), hash: window.location.hash, ready: false };
     $('examFormLoading').classList.remove('hidden');
     // 加载失败时保留重试入口，禁止把未加载的题目清单提交为空卷。
-    ['examName','examDescription','examSaveBtn','examAddSelect','examAddScore','examAddBtn',
-      'examArrangeSaveBtn','examStatusBtn','examDeleteBtn'].forEach(id => { $(id).disabled = true; });
+    lockForm();
     $('examFormError').classList.add('hidden');
     try {
       const [detail, questions] = await Promise.all([
         examId === null ? Promise.resolve(null) : API.examDetail(examId),
         API.questions()
       ]);
-      if (!Array.isArray(questions.questions) || (examId !== null && !Array.isArray(detail?.questions))) {
+      if (!active(state)) return;
+      if (!Array.isArray(questions?.questions) ||
+          (examId !== null && (detail?.id !== examId || !Array.isArray(detail.questions)))) {
         throw new Error('题库或试卷返回的数据不完整，请重试。');
       }
       exam = detail;
@@ -89,11 +111,14 @@ const ExamFormPage = (() => {
         items = (exam.questions || []).map((q) => ({ question_id: q.question_id, score: q.score }));
       }
       render();
+      state.ready = true;
     } catch (e) {
+      if (!active(state)) return;
+      lockForm();
       $('examFormErrorText').textContent = '加载失败：' + (e.message || '未知错误');
       $('examFormError').classList.remove('hidden');
     } finally {
-      $('examFormLoading').classList.add('hidden');
+      if (active(state)) $('examFormLoading').classList.add('hidden');
     }
   }
 
@@ -186,9 +211,30 @@ const ExamFormPage = (() => {
     return (err && err.message) || '操作失败，请重试';
   }
 
+  // 同一表单串行写入。旧请求完成后不能重绘、解锁或跳转另一个表单。
+  async function write(request, apply, failure) {
+    if (!ready()) return;
+    const state = view;
+    state.ready = false;
+    lockForm();
+    try {
+      const result = await request();
+      if (active(state)) apply(result);
+    } catch (err) {
+      if (!active(state)) return;
+      showMsg(failure + errorMessage(err), true);
+      if (err?.code === 'EXAM_ARCHIVED') return load();
+    } finally {
+      if (active(state)) {
+        state.ready = true;
+        render();
+      }
+    }
+  }
+
   async function save(e) {
     if (e) e.preventDefault();
-    if (!isEditor() || archived()) return false;
+    if (!ready() || archived()) return false;
 
     const name = $('examName').value.trim();
     const description = $('examDescription').value.trim();
@@ -196,64 +242,41 @@ const ExamFormPage = (() => {
     if (Array.from(name).length > 100) { showMsg('试卷名称不能超过 100 个字符', true); return false; }
     if (Array.from(description).length > 1000) { showMsg('描述不能超过 1000 个字符', true); return false; }
 
-    const btn = $('examSaveBtn');
-    btn.disabled = true;
-    try {
-      if (examId === null) {
-        exam = await API.createExam({ name: name, description: description });
-        examId = exam.id;
-        /* 新建成功后切到编辑态：URL 同步，便于刷新与分享 */
-        if (typeof window !== 'undefined' && window.location &&
-            window.location.hash !== '#exam-form/' + examId && window.history &&
-            typeof window.history.replaceState === 'function') {
-          window.history.replaceState(null, '', '#exam-form/' + examId);
-        }
-        render();
-        showMsg('试卷已创建，可以开始编排题目', false);
-      } else {
-        exam = await API.updateExam(examId, { name: name, description: description });
-        render();
-        showMsg('基本信息已保存', false);
+    const creating = examId === null;
+    await write(() => creating ? API.createExam({ name, description }) :
+      API.updateExam(examId, { name, description }), result => {
+      if (!Number.isSafeInteger(result?.id) || result.id <= 0 || (!creating && result.id !== examId)) {
+        throw new Error('试卷信息不完整，请返回列表核对。');
       }
-    } catch (err) {
-      showMsg('保存失败：' + errorMessage(err), true);
-      if (err && err.code === 'EXAM_ARCHIVED') load();
-    } finally {
-      btn.disabled = archived();
-    }
+      exam = result;
+      if (creating) {
+        examId = exam.id;
+        window.history.replaceState(null, '', '#exam-form/' + examId);
+        view.hash = window.location.hash;
+      }
+      showMsg(creating ? '试卷已创建，可以开始编排题目' : '基本信息已保存', false);
+    }, '保存失败：');
     return false;
   }
 
   async function toggleStatus() {
-    if (!exam) return;
-    const btn = $('examStatusBtn');
-    btn.disabled = true;
+    if (!ready() || !exam) return;
     const next = archived() ? 'active' : 'archived';
-    try {
-      exam = await API.setExamStatus(examId, next);
-      render();
+    await write(() => API.setExamStatus(examId, next), result => {
+      exam = result;
       showMsg(next === 'archived' ? '试卷已归档，编辑已锁定' : '试卷已恢复为进行中', false);
-    } catch (err) {
-      showMsg('操作失败：' + errorMessage(err), true);
-    } finally {
-      btn.disabled = false;
-    }
+    }, '操作失败：');
   }
 
   async function remove() {
-    if (examId === null) return;
+    if (!ready() || examId === null) return;
     if (!window.confirm('删除后无法恢复，确定删除该试卷？')) return;
-    try {
-      await API.deleteExam(examId);
-      app.navigate('#exams');
-    } catch (err) {
-      showMsg('删除失败：' + errorMessage(err), true);
-    }
+    await write(() => API.deleteExam(examId), () => app.navigate('#exams'), '删除失败：');
   }
 
   /* ── 本地编排操作 ── */
   function add() {
-    if (archived()) return;
+    if (!ready() || archived()) return;
     const select = $('examAddSelect');
     const qid = parseInt(select.value, 10);
     if (!isFinite(qid) || qid <= 0) return;
@@ -277,7 +300,7 @@ const ExamFormPage = (() => {
   }
 
   function move(index, delta) {
-    if (archived()) return;
+    if (!ready() || archived()) return;
     const target = index + delta;
     if (index < 0 || index >= items.length || target < 0 || target >= items.length) return;
     const moved = items.splice(index, 1)[0];
@@ -286,14 +309,14 @@ const ExamFormPage = (() => {
   }
 
   function removeItem(index) {
-    if (archived()) return;
+    if (!ready() || archived()) return;
     if (index < 0 || index >= items.length) return;
     items.splice(index, 1);
     render();
   }
 
   function setScore(index, value) {
-    if (archived()) return;
+    if (!ready() || archived()) return;
     const score = Number(value);
     if (!isFinite(score) || score <= 0 || score > 1000) {
       showMsg('分值需大于 0 且不超过 1000', true);
@@ -305,26 +328,23 @@ const ExamFormPage = (() => {
   }
 
   async function saveArrange() {
+    if (!ready()) return;
     if (examId === null) { showMsg('请先创建试卷', true); return; }
     if (archived()) { showMsg('试卷已归档，不能修改编排', true); return; }
-    const btn = $('examArrangeSaveBtn');
-    btn.disabled = true;
-    try {
-      const payload = items.map((item, index) => ({
-        question_id: item.question_id,
-        position: index + 1,
-        score: item.score
-      }));
-      exam = await API.replaceExamQuestions(examId, payload);
-      items = (exam.questions || []).map((q) => ({ question_id: q.question_id, score: q.score }));
-      render();
+    const payload = items.map((item, index) => ({
+      question_id: item.question_id,
+      position: index + 1,
+      score: item.score
+    }));
+    await write(() => API.replaceExamQuestions(examId, payload), result => {
+      if (result?.id !== examId || !Array.isArray(result.questions)) {
+        throw new Error('试卷信息不完整，请重新加载核对。');
+      }
+      const saved = result.questions.map(q => ({ question_id: q.question_id, score: q.score }));
+      exam = result;
+      items = saved;
       showMsg('编排已保存', false);
-    } catch (err) {
-      showMsg('保存编排失败：' + errorMessage(err), true);
-      if (err && err.code === 'EXAM_ARCHIVED') load();
-    } finally {
-      btn.disabled = archived();
-    }
+    }, '保存编排失败：');
   }
 
   return { show, load, save, toggleStatus, remove, add, move, removeItem, setScore, saveArrange };
