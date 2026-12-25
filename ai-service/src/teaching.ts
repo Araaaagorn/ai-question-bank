@@ -8,7 +8,9 @@ export interface TeachingContext { mode: TeachingMode; hintLevel?: number }
 const skills = new Map<TeachingMode, string>();
 for (const mode of ['solve', 'hint', 'review'] as const) {
   const name = names[mode];
-  const content = readFileSync(new URL(`../../skills/${name}/SKILL.md`, import.meta.url), 'utf8');
+  const content = typeof __AQB_RELEASE__ === 'undefined'
+    ? readFileSync(new URL(`../../skills/${name}/SKILL.md`, import.meta.url), 'utf8')
+    : __AQB_SKILLS__[name]!;
   const match = /^---\r?\nname: ([a-z0-9-]+)\r?\ndescription: ([^\r\n]+)\r?\n---\r?\n([\s\S]+)$/.exec(content);
   if (!match || match[1] !== name || !match[2]?.trim() || content.length > 16384 || !match[3]?.trim()) {
     throw new Error(`无效教学技能：${name}`);

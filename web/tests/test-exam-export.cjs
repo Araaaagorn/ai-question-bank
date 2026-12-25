@@ -1,4 +1,4 @@
-/* 试卷导出前端验证：api 层（导出/策略契约与回退）+ 浏览页 UI 行为
+/* 试卷导出前端验证：api 层（导出/策略契约与网络失败）+ 浏览页 UI 行为
  * 加载真实 web/js/{utils,api,exams}.js + stub fetch/DOM */
 const fs = require('fs');
 const path = require('path');
@@ -27,59 +27,47 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
     check('A1 真实 403 导出抛出且 code=EXPORT_FORBIDDEN', e.code === 'EXPORT_FORBIDDEN' && e.status === 403, e.code + '/' + e.status);
   }
 
-  /* A2: 网络错误 → 回退 mock（markdown 内容含题干与文件名） */
+  const assert = require('node:assert/strict');
+  const A = globalThis.__API;
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const md = await globalThis.__API.exportExam(1, 'markdown', {});
-  const text = await md.blob.text();
-  check('A2a 网络错误回退 mock 导出', !!md.filename && md.filename === 'exam-1.md', md.filename);
-  check('A2b markdown 含试卷名与题干', text.includes('期中数学测验') && text.includes('解方程'), text.slice(0, 60));
-
-  /* A3: 开关语义（options=false 时无选项行；answers=false 无答案） */
-  const noOpt = await globalThis.__API.exportExam(1, 'markdown', { options: false, answers: false, analysis: false });
-  const noText = await noOpt.blob.text();
-  check('A3a options=false 不输出选项', !/^\s+- A\./m.test(noText) && !noText.includes('- A. 2'), noText.slice(0, 80));
-  check('A3b answers=false 不输出答案', !noText.includes('答案：'), noText.slice(0, 80));
-
-  /* A4: 非法格式 */
-  try {
-    await globalThis.__API.exportExam(1, 'word', {});
-    check('A4 非法格式被拒', false, '未抛出');
-  } catch (e) {
-    check('A4 非法格式被拒且 400', e.status === 400 && e.code === 'EXPORT_UNSUPPORTED_FORMAT', e.status + '/' + e.code);
+  for (const format of ['markdown', 'latex', 'docx', 'pdf']) {
+    await assert.rejects(A.exportExam(1, format), {networkError: true});
   }
+  await assert.rejects(A.exportPolicy(1), {networkError: true});
+  await assert.rejects(A.updateExportPolicy(1, {allow_answers: false}), {networkError: true});
+  check('A2 断网时四格式下载与策略读写全部失败', true);
 
-  /* A5: 策略默认值与读写 */
-  const policy = await globalThis.__API.exportPolicy(1);
-  check('A5a 策略默认 allow_export/allow_answers', policy.export_policy.allow_export === true && policy.export_policy.allow_answers === true);
-  check('A5b capabilities 四格式且 ai_answer=true（E1 已接入）', Array.isArray(policy.capabilities.formats) && policy.capabilities.formats.length === 4 && policy.capabilities.ai_answer === true);
+  let call;
+  globalThis.fetch = async (url, opts) => {
+    call = {url, opts};
+    return {ok: true, headers: {get: h => h === 'Content-Disposition'
+      ? "attachment; filename=example.md; filename*=UTF-8''%E8%AF%95%E5%8D%B7.md" : 'text/markdown'},
+      blob: async () => new Blob(['# 试卷'])};
+  };
+  const md = await A.exportExam(1, 'markdown', {options: false, answers: false, analysis: false});
+  check('A3a 导出选项均传入服务器', call.url === '/api/v1/exams/1/export/markdown?options=0&answers=0&analysis=0&ai=0');
+  check('A3b 返回真实文件和 Unicode 文件名', md.filename === '试卷.md' && await md.blob.text() === '# 试卷');
+  await A.exportExam(1, 'pdf', {ai: true});
+  check('A3c AI 授权副本开关与默认值', call.url.endsWith('?options=1&answers=1&analysis=1&ai=1'));
+  globalThis.fetch = async () => ({ok: true, headers: {get: () => 'text/html'}});
+  await assert.rejects(A.exportExam(1, 'docx'), /试卷文件/);
+  globalThis.fetch = async () => ({ok: false, status: 400, json: async () => ({code:'EXPORT_UNSUPPORTED_FORMAT'})});
+  await assert.rejects(A.exportExam(1, 'word'), {status:400, code:'EXPORT_UNSUPPORTED_FORMAT'});
 
-  const updated = await globalThis.__API.updateExportPolicy(1, { allow_export: false });
-  check('A5c PUT 部分更新（仅 allow_export）', updated.export_policy.allow_export === false && updated.export_policy.allow_answers === true);
-
-  /* A6: 策略生效——非归属方导出被拒（teacher id=2 是卷主，换 student） */
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  try {
-    await globalThis.__API.exportExam(1, 'markdown', {});
-    check('A6 非归属方导出被策略拒绝', false, '未抛出');
-  } catch (e) {
-    check('A6 非归属方导出被策略拒绝且 403', e.status === 403 && e.code === 'EXPORT_FORBIDDEN', e.status + '/' + e.code);
-  }
-
-  /* A7: student 不可写策略；非布尔被拒 */
-  try {
-    await globalThis.__API.updateExportPolicy(1, { allow_export: true });
-    check('A7a student 写策略被拒', false, '未抛出');
-  } catch (e) {
-    check('A7a student 写策略被拒且 403', e.status === 403, e.status);
-  }
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  try {
-    await globalThis.__API.updateExportPolicy(1, { allow_export: 'yes' });
-    check('A7b 非布尔值被拒', false, '未抛出');
-  } catch (e) {
-    check('A7b 非布尔值被拒且 400', e.status === 400, e.status);
+  globalThis.fetch = async (url, opts) => {
+    call = {url, opts};
+    return {ok: true, json: async () => ({export_policy: {
+      allow_export: opts.method !== 'PUT', allow_answers: true
+    }})};
+  };
+  await A.exportPolicy(1);
+  check('A4a 获取服务端策略', call.url === '/api/v1/exams/1/export-policy' && call.opts.method === 'GET');
+  const updated = await A.updateExportPolicy(1, {allow_export: false});
+  check('A4b 部分更新策略', call.opts.method === 'PUT' && call.opts.body === '{"allow_export":false}' &&
+    updated.export_policy.allow_export === false && updated.export_policy.allow_answers === true);
+  for (const status of [400, 403]) {
+    globalThis.fetch = async () => ({ok: false, status, json: async () => ({error: '策略未更新'})});
+    await assert.rejects(A.updateExportPolicy(1, {allow_export: true}), {status});
   }
 
   await partB();

@@ -40,6 +40,7 @@
 
 #include "audit.h"
 #include "account_routes.h"
+#include "json_input.h"
 
 /* ── JSON 工具 ── */
 
@@ -219,8 +220,6 @@ static long long parse_path_id(struct MHD_Connection *conn, const char *url,
     }
     return id;
 }
-
-static int contains_null_escape(const char *body, size_t length);
 
 /* 判断字符串是否以给定后缀结尾。dispatch_audited 依赖此工具函数。 */
 static int str_ends_with(const char *s, const char *suffix) {
@@ -1647,15 +1646,6 @@ static enum MHD_Result handle_ai_access(struct MHD_Connection *conn, const char 
     if (json == NULL) return chat_error(conn, 500, "INTERNAL_ERROR", "服务器内部错误");
     enum MHD_Result result = reply_json(conn, 200, json);
     cJSON_free(json); return result;
-}
-
-static int contains_null_escape(const char *body, size_t length) {
-    for (size_t i = 0; i + 1 < length; i++) {
-        if (body[i] != '\\') continue;
-        if (i + 5 < length && memcmp(body + i + 1, "u0000", 5) == 0) return 1;
-        i++; /* 跳过完整转义；\\\\u0000 是普通文字，不是 NUL。 */
-    }
-    return 0;
 }
 
 static int chat_text_valid(cJSON *value) {

@@ -1,3 +1,7 @@
+// Only the distribution build defines this constant. Do not rely on NODE_ENV
+// or on the installer to prevent the development provider reaching a release.
+const development = typeof __AQB_RELEASE__ === 'undefined';
+
 export interface Config {
   temperature?: number;
   templateText?: string;
@@ -9,8 +13,8 @@ export interface Config {
   port: number;
   instanceId: string;
   serviceToken: string;
-  mock: boolean;
-  mockDelayMs: number;
+  mock?: boolean;
+  mockDelayMs?: number;
   apiKey: string;
   routingMode: 'teacher' | 'platform';
   baseUrl: string;
@@ -39,7 +43,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!/^[A-Za-z0-9_-]{32,128}$/.test(serviceToken)) {
     throw new Error('AI_SERVICE_TOKEN must contain 32-128 ASCII letters, digits, _ or -');
   }
-  const mock = env.AI_MOCK === '1';
+  if (!development && env.AI_MOCK && env.AI_MOCK !== '0') {
+    throw new Error('AI_MOCK is unsupported in the production service');
+  }
+  const mock = development && env.AI_MOCK === '1';
   const apiKey = env.AI_API_KEY ?? '';
   const routingMode = env.AI_ROUTING_MODE ?? 'teacher';
   if (routingMode !== 'teacher' && routingMode !== 'platform') throw new Error('Invalid AI_ROUTING_MODE');
@@ -69,8 +76,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     instanceId: env.INSTANCE_ID && env.INSTANCE_ID.length <= 32
       ? env.INSTANCE_ID
       : `port-${env.AI_SERVICE_PORT ?? '8001'}`,
-    serviceToken, mock, apiKey, baseUrl, model, routingMode,
-    mockDelayMs: integer(env, 'AI_MOCK_DELAY_MS', 40, 0, 30000),
+    serviceToken, apiKey, baseUrl, model, routingMode,
+    ...(development ? { mock, mockDelayMs: integer(env, 'AI_MOCK_DELAY_MS', 40, 0, 30000) } : {}),
     timeoutMs: integer(env, 'AI_TIMEOUT_MS', 30000, 50, 120000),
     maxModelCalls: integer(env, 'AI_MAX_MODEL_CALLS', 3, 1, 8),
     maxToolCalls: integer(env, 'AI_MAX_TOOL_CALLS', 6, 0, 16),

@@ -102,8 +102,12 @@ int db_pool_init(const char *path, int pool_size, long busy_timeout_ms) {
         sqlite3 *conn = NULL;
         /* FULLMUTEX = serialized 线程模式：单语句级线程安全（契约 §4 约定 3） */
         if (sqlite3_open_v2(path, &conn,
-                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                                SQLITE_OPEN_FULLMUTEX,
+                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX |
+#ifdef AQB_RELEASE
+                            SQLITE_OPEN_NOFOLLOW,
+#else
+                            SQLITE_OPEN_CREATE,
+#endif
                             NULL) != SQLITE_OK) {
             fprintf(stderr, "✘ 连接池第 %d 个连接打开失败: %s\n", i + 1,
                     conn != NULL ? sqlite3_errmsg(conn) : "unknown");
@@ -114,7 +118,7 @@ int db_pool_init(const char *path, int pool_size, long busy_timeout_ms) {
             return -1;
         }
         char *err = NULL;
-        if (sqlite3_exec(conn, "PRAGMA journal_mode=WAL;", NULL, NULL, &err) !=
+        if (sqlite3_exec(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;", NULL, NULL, &err) !=
                 SQLITE_OK ||
             sqlite3_busy_timeout(conn, (int)busy_timeout_ms) != SQLITE_OK) {
             fprintf(stderr, "✘ 连接池第 %d 个连接 PRAGMA 设置失败: %s\n", i + 1,

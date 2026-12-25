@@ -390,7 +390,7 @@ static int destination(Request *r, const cJSON *old, Destination *dst) {
         status = policy_for(r, owner, 1, &dst->policy);
         if (status != 200) return status;
         if (dst->policy.admin && !shared)
-            return fail(r, 403, "SUBMISSION_CLOSED", "管理员维护的非演示题暂不接受修改建议");
+            return fail(r, 403, "SUBMISSION_CLOSED", "管理员维护的题目暂不接受修改建议");
         dst->teacher = dst->policy.admin ? 0 : owner;
         if (!cJSON_AddNumberToObject(dst->base, "version", dst->version)) return 500;
     } else {

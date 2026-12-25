@@ -1,4 +1,4 @@
-/* #18 重建验证：CRUD 严格回退 / 权限 / 页面行为 / 路由集成 */
+/* #18 重建验证：CRUD 断网保护 / 权限 / 页面行为 / 路由集成 */
 const fs = require('fs');
 const path = require('path');
 const webJs = (f) => fs.readFileSync(path.join(__dirname, '..', 'js', f), 'utf8');
@@ -30,7 +30,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   check('C0 label for 均指向存在的 id', badFor.length === 0, '无效: ' + badFor.join(','));
 }
 
-/* ════════ Part A：api.js CRUD 回退与 mock 契约 ════════ */
+/* ════════ Part A：api.js CRUD 成功和失败契约 ════════ */
 (async () => {
   /* A1: 真实 403 → 原样抛出，不被 mock 掩盖 */
   globalThis.fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: '仅教师和管理员可写', code: 'FORBIDDEN' }) });
@@ -67,53 +67,33 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   const detail = await globalThis.__API.questionDetail(1, { includeVersion: true });
   check('A2c 主动读取编辑版本', targetUrl === '/api/v1/questions/1?include_version=1' && detail.question.version === 4);
 
-  /* A3: 网络不可达 → 回退 mock（teacher 创建成功） */
+  /* A3: 丢失网络时，题库读写都不能返回本地结果。 */
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
-  try {
-    await globalThis.__API.updateQuestion(1, { content: '新内容', version: 4 });
-    check('A2d 带版本写入断网无演示回退', false);
-  } catch (e) {
-    check('A2d 带版本写入断网无演示回退', e.networkError);
-  }
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const created = await globalThis.__API.createQuestion({
-    content: '新题', type: 'single_choice',
-    options: [{ label: 'A', text: '1' }, { label: 'B', text: '2' }],
-    answer: 'A', analysis: '', knowledge_points: ['测试']
-  });
-  check('A3 网络错误回退 mock 且创建成功', created && created.question && created.question.id > 5, JSON.stringify(created).slice(0, 60));
-
-  /* A4: file:// 离线 + student → mock 也执行 403 契约 */
-  globalThis.window = { location: { protocol: 'file:' } };
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  try {
-    await globalThis.__API.deleteQuestion(1);
-    check('A4 离线 student 删除被拒', false, '未抛出');
-  } catch (e) {
-    check('A4 离线 student 删除被拒且 status=403', e.status === 403, 'status=' + e.status);
+  const A = globalThis.__API;
+  for (const [name, call] of [
+    ['题目列表', () => A.questions()],
+    ['题目详情', () => A.questionDetail(1)],
+    ['新增', () => A.createQuestion({content: '新题', type: 'short_answer', answer: 'A'})],
+    ['修改', () => A.updateQuestion(1, { content: '新内容' })],
+    ['带版本修改', () => A.updateQuestion(1, { content: '新内容', version: 4 })],
+    ['删除', () => A.deleteQuestion(1)]
+  ]) {
+    await require('node:assert/strict').rejects(call, { networkError: true });
+    check('A3 断网时拒绝' + name, true);
   }
 
-  /* A5: 离线 teacher → 校验失败原样暴露（answer 不在选项中） */
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  try {
-    await globalThis.__API.createQuestion({ content: 'x', type: 'single_choice', options: [{ label: 'A', text: '1' }], answer: 'Z' });
-    check('A5 answer 不在选项中被拒', false, '未抛出');
-  } catch (e) {
-    check('A5 answer 不在选项中被拒', /answer/.test(e.message), e.message);
+  /* A4: 服务端的 400 和 404 应透传。 */
+  for (const status of [400, 404]) {
+    globalThis.fetch = async () => ({ ok: false, status, json: async () => ({ error: '无效题目' }) });
+    await require('node:assert/strict').rejects(A.updateQuestion(1, {}), {status});
   }
 
-  /* A6: 离线 teacher 更新 + 删除不存在的题 */
-  const upd = await globalThis.__API.updateQuestion(1, { content: '改过的题干' });
-  check('A6 离线更新成功', upd.question.content === '改过的题干');
-  try {
-    await globalThis.__API.updateQuestion(999, { content: 'x' });
-    check('A6b 更新不存在的题被拒', false, '未抛出');
-  } catch (e) {
-    check('A6b 更新不存在的题被拒', /not found/.test(e.message), e.message);
-  }
+  globalThis.fetch = async (url, opts) => {
+    check('A5 发送创建题目请求', url === '/api/v1/questions' && opts.method === 'POST' &&
+      JSON.parse(opts.body).content === '新题');
+    return { ok: true, json: async () => ({ question: {id: 17} }) };
+  };
+  check('A5 返回服务端分配的题号', (await A.createQuestion({ content: '新题' })).question.id === 17);
 
   await partB();
 })();
@@ -162,7 +142,7 @@ async function partB() {
     getUser: () => currentUser,
     setAuth: () => {}, clearAuth: () => {},
     logout: () => Promise.resolve({}),
-    questions: () => Promise.resolve({ questions: [
+    searchQuestions: () => Promise.resolve({ questions: [
       { id: 1, content: '<img onerror=alert(1)> 题干A', type: 'single_choice', knowledge_points: ['X'], options: [] },
       { id: 2, content: '题干B', type: 'short_answer', knowledge_points: [], options: [] }
     ] }),

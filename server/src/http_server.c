@@ -260,7 +260,11 @@ int http_server_start(const AppConfig *cfg) {
     signal(SIGPIPE, SIG_IGN);
     /* Optional loopback bind for an SSH tunnel or a same-host reverse proxy. */
     const char *host = getenv("BIND_ADDRESS");
+#ifdef AQB_RELEASE
+    if (!host || !*host) host = "127.0.0.1";
+#else
     if (!host || !*host) host = "0.0.0.0";
+#endif
     struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(cfg->port) };
     if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
         fprintf(stderr, "BIND_ADDRESS 须为 IPv4 地址\n");

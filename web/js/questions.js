@@ -50,21 +50,20 @@ const QuestionsPage = (() => {
     $('questionsLoading').classList.remove('hidden');
     $('questionsList').innerHTML = '';
     try {
-      const offline = window.location.protocol === 'file:';
-      const data = offline || !API.searchQuestions
-        ? await API.questions() : await API.searchQuestions(params);
+      const data = await API.searchQuestions(params);
       if (!active()) return;
-      const rows = data.questions || [];
+      if (!Array.isArray(data.questions)) throw new Error('题库数据不完整，请重新加载。');
+      const rows = data.questions;
       const total = data.total ?? rows.length;
       if (!rows.length && total > 0 && params.page > 1) return go(Math.ceil(total / params.page_size));
       $('questionsLoading').classList.add('hidden');
-      render(rows, total, notice, offline);
+      render(rows, total, notice);
     } catch (e) {
       if (!active()) return;
       $('questionsLoading').classList.add('hidden');
       $('questionsErrorText').textContent = '加载失败：' + (e.message || '未知错误');
       $('questionsError').classList.remove('hidden');
-      $('questionsList').innerHTML = toolbar(false);
+      $('questionsList').innerHTML = toolbar();
     }
   }
 
@@ -74,11 +73,10 @@ const QuestionsPage = (() => {
     return `<select id="${id}" aria-label="${title}">${options}</select>`;
   }
 
-  function toolbar(offline) {
+  function toolbar() {
     const newButton = canManage() ? `<div class="qb-row">
-      ${offline ? '' : '<button id="qImportOpen" class="btn btn-secondary" onclick="QuestionsPage.startImport()">批量导入</button>'}
+      <button id="qImportOpen" class="btn btn-secondary" onclick="QuestionsPage.startImport()">批量导入</button>
       <button class="btn btn-primary" onclick="QuestionsPage.create()">+ 新增题目</button></div>` : '';
-    if (offline) return newButton;
     return `<form class="qb-search" onsubmit="QuestionsPage.search();return false">
       <div class="qb-row">
         <input type="search" id="qKeyword" aria-label="关键词" placeholder="搜索题干或解析" value="${escapeHtml(params.keyword || '')}">
@@ -96,7 +94,7 @@ const QuestionsPage = (() => {
     </form><div class="qb-row qb-between"><span id="qTotal" role="status"></span>${newButton}</div>`;
   }
 
-  function render(questions, total, notice, offline) {
+  function render(questions, total, notice) {
     const pages = Math.ceil(total / params.page_size);
     const pagination = pages > 1 ? `<div class="qb-row qb-pagination">
        <button class="btn btn-secondary" ${params.page <= 1 ? 'disabled' : ''} onclick="QuestionsPage.go(${params.page - 1})">上一页</button>
@@ -119,10 +117,21 @@ const QuestionsPage = (() => {
         ${actions ? `<div class="q-card-actions">${actions}</div>` : ''}
       </div>`;
     }).join('');
-    $('questionsList').innerHTML = toolbar(offline) +
+    const filtered = ['keyword', 'type', 'difficulty', 'knowledge_point', 'tags'].some(key => params[key]);
+    let empty = '没有匹配的题目，请调整筛选条件。';
+    if (!filtered) {
+      if (API.getUser()?.role === 'admin') {
+        empty = '题库还是空的。请到<a href="#admin-users">用户管理</a>为教师创建账号，或直接新增、导入题目。';
+      } else if (canManage()) {
+        empty = '题库还是空的。请选择「新增题目」或「批量导入」，建立第一道题。';
+      } else {
+        empty = '题库暂无题目。你可以<a href="#question-submit">提交新题</a>，或等教师发布题目。';
+      }
+    }
+    $('questionsList').innerHTML = toolbar() +
       (notice ? `<p class="qb-success" role="status">${escapeHtml(notice)}</p>` : '') +
-      (cards || '<p class="empty-state">没有匹配的题目，请调整筛选条件。</p>') + pagination;
-    if (!offline) $('qTotal').textContent = `共 ${total} 题` + (pages > 1 ? ` · 第 ${params.page} / ${pages} 页` : '');
+      (cards || '<p class="empty-state">' + empty + '</p>') + pagination;
+    $('qTotal').textContent = `共 ${total} 题` + (pages > 1 ? ` · 第 ${params.page} / ${pages} 页` : '');
   }
 
   function startImport() {

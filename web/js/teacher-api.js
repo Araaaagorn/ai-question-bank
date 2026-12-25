@@ -114,14 +114,14 @@ const TeacherApiPage = (() => {
     }
 
     const btn = $('teacherApiSaveBtn');
+    // 失败时也不能将密钥留在输入框中。
+    $('teacherApiKey').value = '';
     btn.disabled = true;
     btn.textContent = '保存中...';
     try {
       const payload = { api_key: key };
       if (model) payload.model = model;
       current = await API.saveTeacherAiApi(payload);
-      /* 提交后立刻清空，避免密钥停留在 DOM 里 */
-      $('teacherApiKey').value = '';
       $('teacherApiModel').value = '';
       render();
       $('teacherApiContent').classList.remove('hidden');

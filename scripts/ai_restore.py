@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Restore into an empty directory only; validate everything before publishing it."""
 import argparse
+from contextlib import closing
 import hmac
 import json
 import os
@@ -40,7 +41,7 @@ def restore(bundle, destination, master_id, checker):
         database = stage / 'database.sqlite3'
         verify_database(database)
         count = verify_credentials(database, checker)
-        with sqlite3.connect(database) as db:
+        with closing(sqlite3.connect(database)) as db, db:
             schema = db.execute('PRAGMA schema_version').fetchone()[0]
             if schema != manifest['schema_version']:
                 raise ValueError('database schema version mismatch')
@@ -55,6 +56,11 @@ def restore(bundle, destination, master_id, checker):
                 db.execute("UPDATE ai_job_outbox SET delivered=0,last_sent=0 WHERE job IN(SELECT id FROM ai_jobs WHERE status='queued')")
             if 'ai_alert_outbox' in tables:
                 db.execute('UPDATE ai_alert_outbox SET lease=NULL,lease_until=NULL WHERE delivered=0')
+            # The installer publishes the database without WAL sidecars. Commit
+            # revocations and job recovery before returning a portable file.
+            db.commit()
+            if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] != 0:
+                raise ValueError('restore checkpoint incomplete')
         verify_database(database)
         report = {'status': 'restored', 'master_key_id': master_id, 'config_version': manifest['config_version'],
                   'verified_credentials': count, 'sessions_invalidated': True, 'production_started': False}

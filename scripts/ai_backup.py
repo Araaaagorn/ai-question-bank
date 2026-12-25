@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Online consistent SQLite backup. Master key and service token never enter the bundle."""
 import argparse
+from contextlib import closing
 import hashlib
 import hmac
 import json
@@ -43,7 +44,7 @@ def connect_read(path):
 
 
 def verify_database(path):
-    with connect_read(path) as db:
+    with closing(connect_read(path)) as db:
         if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
             raise ValueError('database integrity check failed')
         if db.execute('PRAGMA foreign_key_check').fetchone():
@@ -73,7 +74,7 @@ def backup(database, destination, master_id, config=None, checker=None, timeout=
     try:
         target = stage / 'database.sqlite3'
         deadline = time.monotonic() + timeout
-        with connect_read(database) as source, sqlite3.connect(target) as output:
+        with closing(connect_read(database)) as source, closing(sqlite3.connect(target)) as output:
             # Pin a WAL read snapshot. Writers continue while pages are copied.
             source.execute('BEGIN')
             source.execute('SELECT name FROM sqlite_master').fetchall()
@@ -85,7 +86,7 @@ def backup(database, destination, master_id, config=None, checker=None, timeout=
             source.rollback()
         target.chmod(0o600)
         verify_database(target)
-        with connect_read(target) as snapshot:
+        with closing(connect_read(target)) as snapshot:
             snapshot_schema = snapshot.execute('PRAGMA schema_version').fetchone()[0]
             has_runtime = snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_runtime_config'").fetchone()
             runtime = snapshot.execute('SELECT version,master_key_id FROM ai_runtime_config ORDER BY seen_at DESC').fetchall() if has_runtime else []
@@ -113,10 +114,15 @@ def backup(database, destination, master_id, config=None, checker=None, timeout=
                 raise ValueError('configuration version not present in database snapshot')
             (stage / 'platform.json').write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
             files['platform.json'] = checksum(stage / 'platform.json')
-        try:
-            revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=Path(__file__).resolve().parents[1], stderr=subprocess.DEVNULL).decode().strip()
-        except (OSError, subprocess.CalledProcessError):
-            revision = 'unknown'
+        release = Path(__file__).resolve().parents[1] / 'release.json'
+        if release.is_file():
+            revision = json.loads(release.read_text(encoding='utf-8'))['version']
+        else:
+            try:
+                revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=release.parent,
+                                                   stderr=subprocess.DEVNULL).decode().strip()
+            except (OSError, subprocess.CalledProcessError):
+                revision = 'unknown'
         manifest = {'format': 1, 'created_at': int(time.time()), 'schema_version': snapshot_schema,
                     'source_schema_version': schema,
                     'runtime_config_versions': [dict(version=row[0], master_key_id=row[1]) for row in runtime],

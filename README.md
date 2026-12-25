@@ -1,5 +1,6 @@
 # AI+题库智能教学平台
 
+准备部署正式站点请看 [Linux 安装包](release/README.md) 和 [部署指引](release/docs/deployment.md)。以下为源码开发与演示流程。
 
 [部署与维护](docs/deployment.md) · [使用手册](docs/user-guide.md) · [用况与缺口](docs/用况实现状态与缺口分析.md) · [本次验收](docs/acceptance.md)
 

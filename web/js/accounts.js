@@ -43,9 +43,6 @@ const AccountsPage = (() => {
     if (hash !== '#profile' && API.getUser()?.role !== 'admin') {
       return error('仅管理员可访问此页面', false);
     }
-    if (API.isOfflineDemo() || view.token.startsWith('demo-offline-token-')) {
-      return error('账号管理与审计需要连接服务器，请在线登录后使用。', false);
-    }
     view.allowed = true;
     if (hash === '#admin-users') $('usersPanel').classList.remove('hidden');
     if (hash === '#audit-logs') $('auditFilter').classList.remove('hidden');

@@ -21,6 +21,7 @@ function route() {
   });
   /* 教师 AI 配置页同理，只在 #teacher-api 下显示 */
   $('page-teacher-api').classList.add('hidden');
+  $('teacherApiKey').value = '';
   /* 个人中心（C4）同样集中隐藏 */
   const mePage = $('page-me');
   if (mePage) mePage.classList.add('hidden');
@@ -259,7 +260,7 @@ window.app = {
 };
 
 /* ── 支持回车发送 ── */
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   $('chatInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -267,9 +268,34 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 初始路由
+  // 仅在应用脚本可用且通过站点访问时显示登录表单。
+  if (!['http:', 'https:'].includes(window.location.protocol)) return;
+  // 刷新受保护页面时先核对会话，避免重启后继续显示已失效的角色入口。
+  const token = API.getToken();
+  let notice = '';
+  if (token && !['', '#', '#login', '#register'].includes(window.location.hash)) {
+    $('startupNotice').textContent = '正在确认登录状态…';
+    try {
+      const { user } = await API.me();
+      if (API.getToken() === token) API.setAuth(token, user);
+    } catch (err) {
+      if (API.getToken() === token) {
+        API.clearAuth();
+        window.history.replaceState(null, '', '#login');
+        notice = err.status === 401 ? '登录已失效，请重新登录。' : '无法确认登录状态，请检查服务连接后重新登录。';
+      }
+    }
+  }
+  $('startupNotice').hidden = true;
+  $('appRoot').hidden = false;
   route();
+  if (notice) {
+    $('loginError').textContent = notice;
+    $('loginError').classList.remove('hidden');
+  }
 });
 
-/* hash 变化时重新路由 */
-window.addEventListener('hashchange', route);
+/* 初始化完成前不显示缓存的身份。 */
+window.addEventListener('hashchange', () => {
+  if (!$('appRoot').hidden) route();
+});

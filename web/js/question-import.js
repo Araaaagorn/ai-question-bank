@@ -1,22 +1,5 @@
 /* 批量导入始终走真实服务，只允许确认与上次预览完全相同的原文。 */
 const QuestionImport = (() => {
-  const sample = `## 正方形的边长是 6 厘米，面积是多少平方厘米？
-A. 24
-B. 36
-C. 48
-答案：B
-解析：面积等于边长的平方，6 × 6 = 36。
-知识点：平面几何，面积
-标签：基础
-难度：1
-
-## 等差数列的首项为 3，公差为 2，求第 10 项。
-答案：21
-解析：3 + (10 − 1) × 2 = 21。
-知识点：等差数列
-标签：基础
-难度：2`;
-
   function describe(entry) {
     if (entry.status !== 'ok') {
       return `<li class="qb-failed">第 ${entry.index} 题 · ${escapeHtml(entry.reason || '校验失败')}</li>`;
@@ -51,16 +34,16 @@ C. 48
           <option value="latex">LaTeX</option>
         </select>
         <input id="qImportFile" type="file" accept=".md,.markdown,.txt,.tex,.latex,.docx" aria-label="选择 Word 或 UTF-8 文本">
-        <button class="btn btn-secondary btn-sm" id="qImportSample">填入示例</button>
       </div>
       <details><summary>如何导入 Word、PDF、图片和 LaTeX？</summary>
+        Markdown 每题以「## 」开始，纯文本用空行分题。选择题逐行写选项并用 A.、B. 标号。另起一行以「答案：」填写答案。<br>
         .docx 可直接选择，浏览器在本机读取正文并转成 Markdown。请检查题号、公式和答案。
         在项目根目录运行 <code>python3 scripts/extract_questions.py 试卷.pdf -o 草稿.md</code>，
         将路径换成你的 .pdf、.png 或 .jpg，再选择生成的 .md 文件。OCR 结果请逐题核对。
         LaTeX 每题用独占一行的 <code>\\begin{question}</code> 与 <code>\\end{question}</code> 包围，答案沿用「答案：…」。
       </details>
       <div class="qb-columns">
-        <textarea id="qImportText" aria-label="题目原文" placeholder="## 第一题&#10;A. 选项一&#10;B. 选项二&#10;答案：B" spellcheck="false"></textarea>
+        <textarea id="qImportText" aria-label="题目原文" placeholder="在这里粘贴题目原文，或从上方选择文件。" spellcheck="false"></textarea>
         <ol id="qImportResults" aria-label="逐题预览"></ol>
       </div>
       <p id="qImportStatus" role="status"></p>
@@ -75,7 +58,7 @@ C. 48
       !document.getElementById('page-questions').classList.contains('hidden');
     function setBusy(value) {
       busy = value;
-      for (const name of ['Text', 'Format', 'Sample', 'File', 'Preview', 'Close']) el(name).disabled = busy;
+      for (const name of ['Text', 'Format', 'File', 'Preview', 'Close']) el(name).disabled = busy;
       el('Confirm').disabled = busy || !approved;
     }
     function invalidate() {
@@ -145,13 +128,6 @@ C. 48
     input.oninput = format.onchange = () => { el('File').value = ''; invalidate(); };
     el('Preview').onclick = () => submit(true);
     el('Confirm').onclick = () => submit(false);
-    el('Sample').onclick = () => {
-      if (input.value.trim() && !confirm('用示例替换当前原文？')) return;
-      format.value = 'markdown';
-      input.value = sample;
-      el('File').value = '';
-      invalidate();
-    };
     el('File').onchange = async event => {
       const file = event.target.files[0];
       if (!file || busy || !active()) return;

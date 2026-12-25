@@ -50,7 +50,7 @@ export function createApp(config: Config) {
           transport: config.redisUrl ? 'streams' : 'http',
           worker: streamWorker?.stats(),
           service: 'pi-ai-service',
-          mode: config.mock ? 'mock' : 'real',
+          mode: typeof __AQB_RELEASE__ === 'undefined' && config.mock ? 'mock' : 'real',
           instance: config.instanceId,
           uptime_s: Math.floor(process.uptime()),
           concurrency: config.concurrency,

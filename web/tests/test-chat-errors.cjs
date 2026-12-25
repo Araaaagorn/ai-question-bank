@@ -52,8 +52,6 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
       knowledge_points: [], type: 'single_choice', options: [{ label: 'A', text: '1' }]
     } }),
     aiAccess: () => Promise.resolve({ status: 'active', allowed: true, expires_at: null, reason_code: null, quota: null }),
-    isOfflineDemo: () => false,
-    isChatMocked: () => false,
     chat: () => chatError ? Promise.reject(chatError) : Promise.resolve({ reply: 'ok', conversation_id: 'c1' })
   };
   globalThis.PiChatClient = { sendPiChat: () => chatError ? Promise.reject(chatError) : Promise.resolve({ reply: 'ok' }) };

@@ -105,10 +105,6 @@ async function profile() {
   assert.ok(hidden('usersPanel'));
   await page.retry();
   await page.detail(3);
-  api.setAuth('demo-offline-token-1', admin);
-  await route('#admin-users');
-  assert.match(el('accountErrorText').textContent, /在线登录/);
-  await page.retry();
   assert.equal(requests.length, 0);
   api.setAuth('student-token', student);
   reply({ user: student });

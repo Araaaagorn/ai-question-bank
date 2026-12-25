@@ -39,6 +39,7 @@ const ExamFormPage = (() => {
     /* 先复位状态：非法 id 提前返回时也不残留上一份试卷 */
     exam = null;
     items = [];
+    bank = [];
     if (param === 'new') {
       examId = null;
     } else {
@@ -68,14 +69,20 @@ const ExamFormPage = (() => {
 
   async function load() {
     $('examFormLoading').classList.remove('hidden');
+    // 加载失败时保留重试入口，禁止把未加载的题目清单提交为空卷。
+    ['examName','examDescription','examSaveBtn','examAddSelect','examAddScore','examAddBtn',
+      'examArrangeSaveBtn','examStatusBtn','examDeleteBtn'].forEach(id => { $(id).disabled = true; });
     $('examFormError').classList.add('hidden');
     try {
       const [detail, questions] = await Promise.all([
         examId === null ? Promise.resolve(null) : API.examDetail(examId),
-        API.questions().catch(() => ({ questions: [] }))
+        API.questions()
       ]);
+      if (!Array.isArray(questions.questions) || (examId !== null && !Array.isArray(detail?.questions))) {
+        throw new Error('题库或试卷返回的数据不完整，请重试。');
+      }
       exam = detail;
-      bank = Array.isArray(questions) ? questions : (questions.questions || []);
+      bank = questions.questions;
       if (exam) {
         $('examName').value = exam.name || '';
         $('examDescription').value = exam.description || '';
@@ -97,6 +104,7 @@ const ExamFormPage = (() => {
 
     $('examStatusBtn').classList.toggle('hidden', creating);
     $('examDeleteBtn').classList.toggle('hidden', creating);
+    $('examDeleteBtn').disabled = creating;
     if (!creating) {
       $('examStatusBtn').textContent = archived() ? '恢复为进行中' : '归档试卷';
       $('examStatusBtn').disabled = false;
@@ -109,7 +117,7 @@ const ExamFormPage = (() => {
     $('examSaveBtn').disabled = locked;
     $('examAddSelect').disabled = locked || bank.length === 0;
     $('examAddScore').disabled = locked;
-    $('examAddBtn').disabled = locked;
+    $('examAddBtn').disabled = locked || bank.length === 0;
     $('examArrangeSaveBtn').disabled = locked;
     $('examArchiveHint').classList.toggle('hidden', !locked);
     $('examArrangeHint').classList.toggle('hidden', creating);

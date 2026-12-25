@@ -13,7 +13,6 @@ window.PiChatClient = (() => {
       this.jobId = jobId;
       this.payload = payload;
       this.idempotencyKey = idempotencyKey;
-      /* 供 api.js 的 withFallback 判断是否需要回退到离线演示数据 */
       this.networkError = code === 'NETWORK_ERROR';
     }
   }
@@ -38,6 +37,7 @@ window.PiChatClient = (() => {
     let response;
     try {
       response = await fetch(baseUrl.replace(/\/$/, '') + '/api/v1/ai/access' + query, {
+        cache: 'no-store',
         headers: { Authorization: 'Bearer ' + token },
         signal,
       });
@@ -128,7 +128,7 @@ window.PiChatClient = (() => {
       let response;
       try {
         response = await fetch(url, {
-          method,
+          method, cache: 'no-store',
           headers,
           signal: controller.signal,
           body: body === undefined ? undefined : JSON.stringify(body),

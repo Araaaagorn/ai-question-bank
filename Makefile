@@ -16,6 +16,13 @@ SHELL := /bin/bash
 # 所有需要纳入统一构建的模块目录（按需增删）
 MODULES := ai-service server web
 
+.DEFAULT_GOAL := help
+.PHONY: release
+release: ## 使用内部验收过的两段教学视频构建 Linux x86-64 安装包
+	$(MAKE) -C ai-service install release
+	$(MAKE) -C server release
+	python3 -B release/build.py --videos "$(VIDEOS)" --output release-output
+
 .PHONY: help setup env-check install lint test build run clean $(MODULES)
 
 help: ## 显示所有可用目标

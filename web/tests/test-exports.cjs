@@ -2,7 +2,7 @@
  *
  * 覆盖：
  *   C0  index.html 结构（页面/开关/导航/脚本引入，id 唯一）
- *   A   api.js 作业契约（POST/GET/retry/下载 + 错误码 + 离线演示状态机）
+ *   A   api.js 作业契约（POST/GET/retry/下载 + 错误码 + 网络失败处理）
  *   B   ExportsPage 行为（选择、创建、轮询渲染、下载、重试、错误文案）
  */
 const fs = require('fs');
@@ -89,34 +89,18 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
     check('A5 409 抛出且 code 正确', e.status === 409 && e.code === 'EXPORT_ITEM_NOT_READY', e.status + '/' + e.code);
   }
 
-  /* A6: 断网回退离线演示：创建 → 轮询推进 → 下载（状态机） */
+  /* A6: 离线时不创建作业、不推进作业、不提供占位下载。 */
+  const assert = require('node:assert/strict');
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const B = globalThis.__API;
-  const job = (await B.createExportJob({ exam_ids: [1, 2], format: 'markdown', answers: false, ai: true })).export_job;
-  check('A6a 离线创建返回作业视图', job.job_id && job.status === 'pending' && job.items.length === 2, JSON.stringify(job));
-  check('A6b 选项快照归一化', job.options.answers === false && job.options.ai === true, JSON.stringify(job.options));
-  const step1 = (await B.getExportJob(job.job_id)).export_job;
-  check('A6c 第一次轮询推进一卷', step1.items.filter((it) => it.status === 'succeeded').length === 1, JSON.stringify(step1.items));
-  const step2 = (await B.getExportJob(job.job_id)).export_job;
-  check('A6d 第二次轮询后作业完成', step2.status === 'completed' &&
-    step2.items.every((it) => it.status === 'succeeded'), JSON.stringify(step2.items));
-  const offlineFile = await B.downloadExportJobFile(job.job_id, 1);
-  check('A6e 离线下载返回文件', offlineFile.filename === 'exam-1.md' && (await offlineFile.blob.text()).length > 0, offlineFile.filename);
+  await assert.rejects(A.createExportJob({exam_ids: [1], format: 'docx'}), {networkError: true});
+  await assert.rejects(A.getExportJob('job'), {networkError: true});
+  await assert.rejects(A.retryExportJob('job', [1]), {networkError: true});
+  await assert.rejects(A.downloadExportJobFile('job', 1), {networkError: true});
+  check('A6 断网不产生虚假作业、进度和文件', true);
 
-  /* A7: 离线校验（空列表 / 非法格式） */
-  try {
-    await B.createExportJob({ exam_ids: [], format: 'markdown' });
-    check('A7a 空 exam_ids 被拒', false, '未抛出');
-  } catch (e) {
-    check('A7a 空 exam_ids 被拒', e.status === 400 && e.code === 'EXPORT_INVALID_REQUEST', e.code);
-  }
-  try {
-    await B.createExportJob({ exam_ids: [1], format: 'doc' });
-    check('A7b 非法格式被拒', false, '未抛出');
-  } catch (e) {
-    check('A7b 非法格式被拒', e.status === 400 && e.code === 'EXPORT_UNSUPPORTED_FORMAT', e.code);
+  for (const code of ['EXPORT_INVALID_REQUEST', 'EXPORT_UNSUPPORTED_FORMAT']) {
+    globalThis.fetch = async () => ({ok: false, status: 400, json: async () => ({code})});
+    await assert.rejects(A.createExportJob({exam_ids: [], format: 'bad'}), {status: 400, code});
   }
 
   await partB();

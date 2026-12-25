@@ -47,7 +47,8 @@ export interface AgentRun {
 export function startAgent(config: Config, request: Submission, history: AgentMessage[], teaching: TeachingContext): AgentRun {
   const models = createModels(); // 默认仅内存凭证，不读取个人 Pi 的配置或扩展。
   let model: Model<string>;
-  if (config.mock) {
+  // Inline the build guard so esbuild discards this provider and its imports.
+  if (typeof __AQB_RELEASE__ === 'undefined' && config.mock) {
     const mock = fauxProvider({ provider: 'question-bank-mock', models: [{ id: 'mock' }] });
     mock.setResponses([async (context, options) => {
       await delay(config.mockDelayMs, undefined, { signal: options?.signal });
@@ -80,7 +81,7 @@ export function startAgent(config: Config, request: Submission, history: AgentMe
     initialState: { systemPrompt: teachingInstructions(teaching, tools.map(tool => tool.name)) + (config.templateText ? '\n可信教学模板：\n' + config.templateText : ''), model, tools,
                     messages: structuredClone(history), thinkingLevel: 'off' },
     streamFn: (selectedModel, context, options) => models.streamSimple(selectedModel, context, {
-      ...options, apiKey: config.mock ? 'mock' : config.apiKey,
+      ...options, apiKey: typeof __AQB_RELEASE__ === 'undefined' && config.mock ? 'mock' : config.apiKey,
       maxTokens: config.maxOutputTokens, timeoutMs: config.timeoutMs,
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       maxRetries: 0, maxRetryDelayMs: 1000,
@@ -141,7 +142,7 @@ export function startAgent(config: Config, request: Submission, history: AgentMe
         const final = messages.findLast(message => message.role === 'assistant') as AssistantMessage;
         final.content.push({ type: 'text', text: reply });
       }
-      return { reply, model: config.mock ? 'mock' : config.model,
+      return { reply, model: typeof __AQB_RELEASE__ === 'undefined' && config.mock ? 'mock' : config.model,
                messages,
                usage: { input_tokens: inputTokens, output_tokens: outputTokens,
                         model_calls: modelCalls, tool_calls: toolCalls } };

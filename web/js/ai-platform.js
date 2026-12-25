@@ -4,7 +4,7 @@ const AiPlatformPage = (() => {
   let timer;
   const $ = id => document.getElementById(id);
   async function api(path, method = 'GET', value) {
-    const response = await fetch('/api/v1' + path, { method,
+    const response = await fetch('/api/v1' + path, { method, cache: 'no-store',
       headers: { Authorization: 'Bearer ' + API.getToken(), 'Content-Type': 'application/json' },
       ...(value !== undefined ? { body: JSON.stringify(value) } : {}) });
     const data = await response.json();

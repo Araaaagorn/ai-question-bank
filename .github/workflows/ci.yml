@@ -36,6 +36,12 @@ jobs:
           python3 -B scripts/test_duplicate_search.py
           python3 -B scripts/test_run_local.py
           python3 -B scripts/verify_recovery.py
+      - name: 发行版空库、交互安装与恢复
+        run: |
+          make -C ai-service release
+          make -C server test-release
+          python3 -B release/build.py --preview "$RUNNER_TEMP/aqb-package"
+          python3 -B release/test_package.py "$RUNNER_TEMP/aqb-package"
 
   # 前端静态页：无构建链，make -C web 分派语法检查与 Node stub 测试
   # （非分支保护 required check，结果在 PR 页可见；将来稳定后可加入保护）

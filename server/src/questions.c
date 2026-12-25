@@ -99,7 +99,12 @@ int question_prepare(const cJSON *input, const cJSON *base, cJSON **out, const c
 #define READ_QUESTION "SELECT key_name," VALUE("content") "," VALUE("type") "," \
     VALUE("answer") "," VALUE("analysis") "," VALUE("options") "," VALUE("knowledge_points") \
     ",coalesce(" VALUE("version") ",'1')," VALUE("teacher_id") "," \
-    VALUE("difficulty") "," VALUE("tags") "," VALUE("seed_key") " FROM qdata "
+    VALUE("difficulty") "," VALUE("tags") SEED_COLUMN " FROM qdata "
+#ifdef AQB_RELEASE
+#define SEED_COLUMN ""
+#else
+#define SEED_COLUMN "," VALUE("seed_key")
+#endif
 #define ACTIVE " GROUP BY key_name HAVING coalesce(" VALUE("status") ",'active')='active'"
 
 static cJSON *decode(sqlite3_stmt *st) {
@@ -125,10 +130,15 @@ fail:
 /* 服务端首次初始化才写入 seed_key，公开写接口不接受该字段。
  * 不把管理员创建的普通题或仅仅编号相同的旧题误判为共享种子。 */
 static int shared_seed(sqlite3_stmt *st) {
+#ifdef AQB_RELEASE
+    (void)st;
+    return 0;
+#else
     int id = sqlite3_column_int(st, 0);
     const char *key = (const char *)sqlite3_column_text(st, 11);
     return id >= 1 && id <= 5 && sqlite3_column_int(st, 8) == 1 &&
            key && !strncmp(key, "demo-", 5);
+#endif
 }
 
 int question_read_access(sqlite3 *db, int id, cJSON **out, int *version, int *owner, int *shared) {

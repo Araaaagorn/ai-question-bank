@@ -61,6 +61,9 @@ int password_verify(const char *password, const char *encoded, int *legacy) {
         return rc == 0 ? 1 : rc == ARGON2_VERIFY_MISMATCH ? 0 : -1;
     }
 
+#ifdef AQB_RELEASE
+    return -1;
+#else
     static const char salt[] = "ai-question-bank-demo-salt-2026";
     static const char hex[] = "0123456789abcdef";
     unsigned char digest[SHA256_DIGEST_LENGTH];
@@ -80,4 +83,5 @@ int password_verify(const char *password, const char *encoded, int *legacy) {
     }
     *legacy = 1;
     return CRYPTO_memcmp(expected, encoded, sizeof(expected)) == 0;
+#endif
 }

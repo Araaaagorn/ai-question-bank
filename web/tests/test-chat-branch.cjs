@@ -65,8 +65,6 @@ function makeEl(id) {
   globalThis.API = {
     getToken: () => 'tok',
     getUser: () => ({ id: 3, name: '李同学', role: 'student' }),
-    isOfflineDemo: () => false,
-    isChatMocked: () => false,
     questionDetail: () => Promise.resolve({ question: {
       id: 1, content: '题干', analysis: '', answer: 'A', knowledge_points: [], type: 'single_choice',
       options: [{ label: 'A', text: '1' }]

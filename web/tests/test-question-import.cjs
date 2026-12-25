@@ -77,7 +77,10 @@ context.fetch = async (url, opts) => {
   assert.equal(query.get('page_size'), '20');
   assert.equal(query.get('page'), '2');
   page.startImport();
-  get('qImportSample').onclick();
+  assert.equal(get('qImportText').value, '', '默认不预置题目');
+  get('qImportText').value = '## 测试题\n答案：8';
+  get('qImportFormat').value = 'markdown';
+  get('qImportText').oninput();
   assert.equal(get('qImportConfirm').disabled, true);
   await get('qImportPreview').onclick();
   assert.equal(calls.at(-1).body.dry_run, true);
@@ -99,6 +102,6 @@ context.fetch = async (url, opts) => {
   await tick();
   assert.doesNotMatch(get('questionsList').innerHTML, /qImportOpen/);
   context.fetch = async () => { throw new Error('offline'); };
-  await assert.rejects(API.importQuestions({}), /offline/);
+  await assert.rejects(API.importQuestions({}), {networkError: true});
   console.log('PASS 题库筛选、标签转义、导入预览与防止重复提交');
 })().catch(error => { console.error(error); process.exitCode = 1; });

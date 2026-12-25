@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include "release.h"
 #include <curl/curl.h>
 #include <sqlite3.h>
 
@@ -20,7 +23,7 @@
 #include "ai_queue.h"
 #include "ai_ops.h"
 
-int main(void) {
+int main(int argc, char **argv) {
     /* ids.c 的原子取号依赖 SQLite >= 3.35（RETURNING 语法）。启动时提前校验并明确
      * 拒绝低版本，避免在注册/建题/建卷时才暴露 SQL 语法错误。 */
     if (sqlite3_libversion_number() < 3035000) {
@@ -29,17 +32,33 @@ int main(void) {
         return 1;
     }
 
-    AppConfig cfg = config_load();
-
     /* 线程模式：显式 SERIALIZED（默认即为此值；契约 §4 约定 3 要求在
      * db_pool_init 之前设置，重复设置无害）。 */
     (void)sqlite3_config(SQLITE_CONFIG_SERIALIZED);
 
+#ifdef AQB_RELEASE
+    umask(0077);
+    if (argc == 2 && strcmp(argv[1], "--init-admin") == 0)
+        return release_init_admin(getenv("DATABASE_PATH"));
+    if (argc != 1) {
+        fprintf(stderr, "用法：ai-question-bank-server [--init-admin]\n");
+        return 2;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    AppConfig cfg = config_load();
+#ifdef AQB_RELEASE
+    if (release_validate(&cfg)) return 1;
+#else
     int rc = db_init(cfg.db_path);
     if (rc != 0) {
         fprintf(stderr, "✘ 数据库初始化失败（%s）\n", cfg.db_path);
         return 1;
     }
+
+#endif
 
     /* 连接池（T1-A）：WAL + busy_timeout；所有请求线程经 db_acquire 借还。 */
     if (db_pool_init(cfg.db_path, cfg.db_pool_size,
@@ -48,8 +67,7 @@ int main(void) {
         return 1;
     }
 
-    /* 启动期初始化与 seed：在派生任何请求线程之前完成（契约 §4 约定 3）。
-     * 各 *_init / seed 均幂等（IF NOT EXISTS / 幂等检查），借一个连接跑完归还。 */
+    /* 在派生请求线程前，用一个连接完成各模块的幂等初始化。 */
     sqlite3 *db = db_acquire();
     if (db == NULL) {
         fprintf(stderr, "✘ 获取数据库连接失败\n");
@@ -57,6 +75,7 @@ int main(void) {
         return 1;
     }
 
+#ifndef AQB_RELEASE
     rc = kv_init(db);
     if (rc != 0) {
         fprintf(stderr, "✘ kv_store 初始化失败\n");
@@ -83,7 +102,7 @@ int main(void) {
         return 1;
     }
 
-    printf("✔ 数据库就绪: %s\n", cfg.db_path);
+#endif
     if (ai_access_init(db) != 0) {
         fprintf(stderr, "✘ AI 授权存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;
@@ -94,6 +113,12 @@ int main(void) {
         db_release(db); db_pool_close(); return 1;
     }
 
+#ifdef AQB_RELEASE
+    if (teacher_api_verify_all(&cfg, db) < 0) {
+        fprintf(stderr, "教师凭证校验失败，请检查原加密主密钥与数据库是否匹配。\n");
+        db_release(db); db_pool_close(); return 1;
+    }
+#endif
     if (submissions_init(db) != 0) {
         fprintf(stderr, "投稿存储初始化失败\n");
         db_release(db); db_pool_close(); return 1;
@@ -128,6 +153,7 @@ int main(void) {
         db_release(db); db_pool_close(); return 1;
     }
 
+    printf("✔ 数据库就绪: %s\n", cfg.db_path);
     db_release(db);
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {

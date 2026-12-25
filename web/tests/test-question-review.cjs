@@ -26,7 +26,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   }
 }
 
-/* ════════ Part A：api.js 契约与回退 ════════ */
+/* ════════ Part A：api.js 契约与失败处理 ════════ */
 (async () => {
   /* A1: 真实 403（student 查审核队列）原样抛出，不被 mock 掩盖 */
   globalThis.fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: '仅教师和管理员可查看', code: 'FORBIDDEN' }) });
@@ -50,89 +50,31 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
     check('A2 审核 409 抛出且 status=409', e.status === 409, 'status=' + e.status);
   }
 
-  /* A3: 网络不可达 → 回退 mock */
+  const assert = require('node:assert/strict');
+  const A = globalThis.__API;
+  /* A3: 即使曾经登录过，断网也不能让投稿或审核显示成功。 */
   globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const list = await globalThis.__API.questions({ status: 'pending' });
-  check('A3 网络错误回退 mock 队列', list && Array.isArray(list.questions), JSON.stringify(list).slice(0, 50));
+  await assert.rejects(A.questions({ status: 'pending' }), {networkError: true});
+  await assert.rejects(A.reviewQuestion(1, 'approve'), {networkError: true});
+  await assert.rejects(A.createSubmission({}), {networkError: true});
+  await assert.rejects(A.reviewSubmission(1, {decision: 'approve'}), {networkError: true});
+  check('A3 断网时列表、投稿、审核均失败', true);
 
-  /* A4: 离线投稿契约：student → pending；teacher → active */
-  globalThis.window = { location: { protocol: 'file:' } };
-  eval(webJs('api.js') + ';globalThis.__API = API;');
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  const submitted = await globalThis.__API.createQuestion({
-    content: '学生投稿题', type: 'single_choice',
-    options: [{ label: 'A', text: '1' }, { label: 'B', text: '2' }],
-    answer: 'A', analysis: '', knowledge_points: ['投稿']
-  });
-  check('A4a 离线 student 投稿 → pending', submitted.question.status === 'pending', 'status=' + submitted.question.status);
-  const activeList = await globalThis.__API.questions();
-  check('A4b pending 题不出现在默认列表', !activeList.questions.some((q) => q.id === submitted.question.id));
-
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const created = await globalThis.__API.createQuestion({
-    content: '教师建的题', type: 'short_answer', options: [], answer: '略', analysis: '', knowledge_points: []
-  });
-  check('A4c 离线 teacher 新增 → active', created.question.status === 'active', 'status=' + created.question.status);
-
-  /* A5: 离线队列权限 */
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  try {
-    await globalThis.__API.questions({ status: 'pending' });
-    check('A5a 离线 student 查队列被拒', false, '未抛出');
-  } catch (e) {
-    check('A5a 离线 student 查队列被拒且 403', e.status === 403, 'status=' + e.status);
-  }
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const pending = await globalThis.__API.questions({ status: 'pending' });
-  check('A5b teacher 待审队列含投稿题', pending.questions.some((q) => q.id === submitted.question.id));
-
-  /* A6: 审核状态机 */
-  const approved = await globalThis.__API.reviewQuestion(submitted.question.id, 'approve');
-  check('A6a approve → active', approved.question.status === 'active', 'status=' + approved.question.status);
-  try {
-    await globalThis.__API.reviewQuestion(submitted.question.id, 'approve');
-    check('A6b 重复审核被拒', false, '未抛出');
-  } catch (e) {
-    check('A6b 重复审核被拒且 409', e.status === 409, 'status=' + e.status);
-  }
-
-  /* 待审题必须由 student 投稿产生（teacher 建的直接 active） */
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  const rej = await globalThis.__API.createQuestion({
-    content: '将被驳回的题', type: 'short_answer', options: [], answer: 'x', analysis: '', knowledge_points: []
-  });
-  check('A6c student 投稿进入待审', rej.question.status === 'pending', 'status=' + rej.question.status);
-  globalThis.__API.setAuth('t', { id: 2, role: 'teacher' });
-  const rejected = await globalThis.__API.reviewQuestion(rej.question.id, 'reject');
-  check('A6d 旧接口 reject → rejected', rejected.question.status === 'rejected');
-  const rejectedList = await globalThis.__API.questions({ status: 'rejected' });
-  check('A6d rejected 队列可见该题', rejectedList.questions.some((q) => q.id === rej.question.id));
-
-  /* A7: 非法 action */
-  try {
-    await globalThis.__API.reviewQuestion(submitted.question.id, 'maybe');
-    check('A7 非法 action 被拒', false, '未抛出');
-  } catch (e) {
-    check('A7 非法 action 被拒且 400', e.status === 400, 'status=' + e.status);
-  }
-
-  /* A8: 4745589 契约收口——admin 可查队列但不可审（POST /review 仅 teacher） */
-  globalThis.__API.setAuth('t', { id: 3, role: 'student' });
-  const adminPending = await globalThis.__API.createQuestion({
-    content: 'admin 视角的待审题', type: 'short_answer', options: [], answer: 'x',
-    analysis: '', knowledge_points: []
-  });
-  check('A8 前置 student 投稿进入待审', adminPending.question.status === 'pending');
-  globalThis.__API.setAuth('t', { id: 1, role: 'admin' });
-  const adminList = await globalThis.__API.questions({ status: 'pending' });
-  check('A8a admin 可查看审核队列', Array.isArray(adminList.questions) && adminList.questions.length > 0);
-  try {
-    await globalThis.__API.reviewQuestion(adminPending.question.id, 'approve');
-    check('A8b admin 审核被拒', false, '未抛出');
-  } catch (e) {
-    check('A8b admin 审核被拒且 403', e.status === 403, 'status=' + e.status);
+  /* A4: 审核必须传完整请求，状态及权限结果由后端判断。 */
+  let call;
+  globalThis.fetch = async (url, opts) => {
+    call = {url, opts};
+    return { ok: true, json: async () => ({question: {status: 'active'}}) };
+  };
+  await A.questions({status: 'pending'});
+  check('A4a 按状态查询', call.url === '/api/v1/questions?status=pending' && call.opts.method === 'GET');
+  const result = await A.reviewQuestion(5, 'approve');
+  check('A4b 发送审核决定并读取服务器结果', call.url === '/api/v1/questions/5/review' &&
+    call.opts.method === 'POST' && JSON.parse(call.opts.body).action === 'approve' &&
+    result.question.status === 'active');
+  for (const status of [400, 403, 409]) {
+    globalThis.fetch = async () => ({ok: false, status, json: async () => ({error: '无法审核'})});
+    await assert.rejects(A.reviewQuestion(5, 'approve'), {status});
   }
 
   await partB();

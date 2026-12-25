@@ -4,6 +4,8 @@
 #include <string.h>
 #include <openssl/crypto.h>
 #include "account_routes.h"
+#include "release.h"
+#include "json_input.h"
 #include "accounts.h"
 #include "audit.h"
 #include "auth.h"
@@ -95,6 +97,15 @@ static int strong(const char *password) {
     }
     return alpha && digit;
 }
+
+#ifdef AQB_RELEASE
+int release_credentials_valid(const char *username, const char *password) {
+    int n = length(username);
+    return n >= 1 && n <= 50 && !isspace((unsigned char)username[0]) &&
+           !isspace((unsigned char)username[strlen(username)-1]) &&
+           strong(password) && length(password) >= 12 && strcmp(password, username);
+}
+#endif
 
 static int positive(const char *s, const char **rest) {
     if (!s || !isdigit((unsigned char)*s)) return 0;
@@ -256,7 +267,7 @@ enum MHD_Result account_route(struct MHD_Connection *conn, const char *path,
         }
     } else {
         /* cJSON 使用 C 字符串，禁止 NUL 截断及重复键带来的歧义。 */
-        cJSON *input = body && len && !memchr(body, 0, len) && !strstr(body, "\\u0000")
+        cJSON *input = body && len && !memchr(body, 0, len) && !contains_null_escape(body, len)
             ? cJSON_ParseWithLengthOpts(body, len + 1, NULL, 1) : NULL;
         int valid = cJSON_IsObject(input);
         cJSON *item;

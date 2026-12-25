@@ -9,6 +9,8 @@
 *.a
 *.so
 server/ai-question-bank-server
+server/ai-question-bank-release
+/release-output/
 server/credential-check
 server/bin/
 

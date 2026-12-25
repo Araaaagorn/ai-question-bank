@@ -110,7 +110,15 @@ int ai_transfer_create(CURL *curl, const AppConfig *cfg, const char *method,
     SET_OPTION(CURLOPT_NOSIGNAL, 1L);
     SET_OPTION(CURLOPT_PROXY, ""); /* 内部请求绕过系统代理，避免服务凭证外泄。 */
     SET_OPTION(CURLOPT_FOLLOWLOCATION, 0L);
-    SET_OPTION(CURLOPT_PROTOCOLS_STR, "http,https");
+    /* 发行包可能用新头文件构建、运行时加载 7.81 版 libcurl。
+     * 使用两个 ABI 均支持的位掩码，始终限制为 HTTP(S)。 */
+#ifdef CURL_IGNORE_DEPRECATION
+    CURL_IGNORE_DEPRECATION(
+        SET_OPTION(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    )
+#else
+    SET_OPTION(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
     SET_OPTION(CURLOPT_WRITEFUNCTION, receive_data);
     SET_OPTION(CURLOPT_WRITEDATA, &transfer->response);
     if (body != NULL) {

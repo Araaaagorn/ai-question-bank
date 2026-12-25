@@ -11,7 +11,6 @@ const ChatPage = (() => {
   const $ = (id) => document.getElementById(id);
   let currentQuestionId = null;
   let currentMode = 'solve';
-  let chatMockNoticeShown = false;
 
   /* conversation_id 按 "题目 + 模式" 隔离保存，支持同题追问 */
   const conversations = new Map();
@@ -112,7 +111,7 @@ const ChatPage = (() => {
       aiAccess = { status: 'not_granted', allowed: false, expires_at: null };
     }
     renderAiAccess();
-    setSendEnabled(!restoring && !activeController && (aiAccess.allowed || API.isOfflineDemo()));
+    setSendEnabled(!restoring && !activeController && aiAccess.allowed);
     return aiAccess;
   }
 
@@ -135,7 +134,6 @@ const ChatPage = (() => {
 
     // 重置
     $('chatMessages').innerHTML = '';
-    chatMockNoticeShown = false;
     $('chatInput').value = '';
     $('studentAnswerInput').value = '';
     $('detailLoading').classList.remove('hidden');
@@ -167,11 +165,6 @@ const ChatPage = (() => {
       if (existing) loadTree(existing, { restore: true });
     }
 
-    /* 离线演示时明确告知 */
-    if (typeof API !== 'undefined' && API.isOfflineDemo && API.isOfflineDemo()) {
-      addMessage('system', '⚠ 离线演示模式：数据来自前端内置演示集，未连接后端，回复不是真实 AI 生成。');
-    }
-
     // 查询 AI 权限（非阻塞）
     refreshAiAccess(true);
   }
@@ -184,7 +177,7 @@ const ChatPage = (() => {
   async function loadQuestionDetail(id) {
     const epoch = ++detailEpoch;
     clearExportEditor();
-    const canPublish = API.getUser()?.role === 'teacher' && !API.isOfflineDemo?.() &&
+    const canPublish = API.getUser()?.role === 'teacher' &&
                        typeof API.aiAnswer === 'function';
     /* 重试时先复位到加载态 */
     $('detailError').classList.add('hidden');
@@ -436,12 +429,6 @@ const ChatPage = (() => {
         renderForkHint();
         if (treeConversationId) await loadTree(treeConversationId);
       }
-      if (activeController !== myController) return;
-
-      if (!chatMockNoticeShown && API.isChatMocked && API.isChatMocked()) {
-        chatMockNoticeShown = true;
-        addMessage('system', '⚠ 上面这条回复来自前端内置演示数据：后端 /api/v1/chat 尚未实现，不是真实 AI 生成。');
-      }
     } catch (e) {
       if (activeController !== myController) return;
       removeMessage(loadingId);
@@ -454,7 +441,7 @@ const ChatPage = (() => {
       if (activeController === myController) {
         activeController = null;
         activeJobId = null;
-        setSendEnabled(aiAccess?.allowed || API.isOfflineDemo());
+        setSendEnabled(aiAccess?.allowed);
         setInputsEnabled(true);
         setCancelVisible(false);
       }
@@ -654,7 +641,7 @@ const ChatPage = (() => {
       if (restore && isCurrent()) {
         restoring = false;
         setInputsEnabled(true);
-        setSendEnabled(!!aiAccess?.allowed || API.isOfflineDemo());
+        setSendEnabled(!!aiAccess?.allowed);
       }
     }
   }

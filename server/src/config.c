@@ -8,6 +8,7 @@
 #include "config.h"
 #include "concurrency.h"
 
+#ifndef AQB_RELEASE
 /* 从 server/ 工作目录自动加载 .env 文件（若存在），
  * 不覆盖已有环境变量（setenv overwrite=0）。
  * 使 make run / 直接运行二进制都能自动读取配置。 */
@@ -45,6 +46,8 @@ static void load_env_file(void) {
     }
     fclose(f);
 }
+
+#endif
 
 static const char *env_or(const char *key, const char *fallback) {
     const char *v = getenv(key);
@@ -120,8 +123,10 @@ static int split_instance_urls(const char *raw, const char **out, int max) {
 }
 
 AppConfig config_load(void) {
+#ifndef AQB_RELEASE
     const char *skip_env = getenv("AQB_SKIP_ENV_FILE");
     if (skip_env == NULL || strcmp(skip_env, "1") != 0) load_env_file();
+#endif
     AppConfig cfg = {0};
     cfg.port = atoi(env_or("PORT", "8000"));
     if (cfg.port <= 0 || cfg.port > 65535) cfg.port = 8000;

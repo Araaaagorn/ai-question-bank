@@ -27,6 +27,7 @@ const AuthPage = (() => {
       const password = $('password').value;
       const data = await API.login(username, password);
       // data: { token, user: { id, username, name, role } }
+      $('password').value = '';
       API.setAuth(data.token, data.user);
       // 跳转到题目列表
       navigate('#questions');
@@ -56,7 +57,6 @@ const RegisterPage = (() => {
     $('regUsername').value = '';
     $('regPassword').value = '';
     $('regConfirm').value = '';
-    $('regRole').value = 'student';
     $('regUsername').focus();
   }
 
@@ -72,7 +72,6 @@ const RegisterPage = (() => {
     const username = $('regUsername').value.trim();
     const password = $('regPassword').value;
     const confirm = $('regConfirm').value;
-    const role = $('regRole').value;
 
     $('regError').classList.add('hidden');
 
@@ -85,7 +84,7 @@ const RegisterPage = (() => {
       showError('两次输入的密码不一致');
       return false;
     }
-    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    if (Array.from(password).length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
       showError('密码至少 8 位，且必须包含字母和数字');
       return false;
     }
@@ -93,8 +92,8 @@ const RegisterPage = (() => {
     btn.disabled = true;
     btn.textContent = '注册中...';
     try {
-      const data = await API.register(username, password, confirm, role);
-      /* docs/auth.md：注册成功自动创建 Session，直接进入已登录状态 */
+      const data = await API.register(username, password, confirm);
+      $('regPassword').value = $('regConfirm').value = '';
       API.setAuth(data.token, data.user);
       navigate('#questions');
     } catch (err) {
