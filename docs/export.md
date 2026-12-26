@@ -249,7 +249,7 @@ X-Content-Type-Options: nosniff
 
 ### 8.1 数据源约定（授权公开副本）
 
-- 存储：复用 `kv_store` 的 **`qdata`** 命名空间，key 为题目 id 的十进制字符串，value_name 为 **`ai_answer`**，不新增命名空间——这是 `server/src/export.c`「AI 解答预留位」注释预留的接线方案，四种渲染器已写好 `ai_answer` 输出分支，实现时无需改动渲染代码。
+- 存储：复用 `kv_store` 的 **`qdata`** 命名空间，key 为题目 id 的十进制字符串，value_name 为 **`ai_answer`**，不新增命名空间——由 `server/src/export.c` 读取，四种渲染器均可输出已授权内容。
 - `value` 为 JSON 对象字符串：
 
 ```json
@@ -377,8 +377,8 @@ X-Content-Type-Options: nosniff
 
 ### 9.6 存储
 
-- 元数据：`kv_store` 命名空间 **`xport`**，key = `job_id`，value 为 items 状态 JSON（含 `created_by`、选项快照、逐卷 `status` / `filename` / `bytes` / `code` / `claimed_at`）。
-- 文件：`server/data/exports/{job_id}/exam-{exam_id}.{ext}`，渲染成功即落盘；重复查询/下载直接复用。
+- 元数据：`kv_store` 命名空间 **`xport`**，key 为 `job_id`，value_name 为 `job`，value 为作业状态 JSON（含 `created_by`、选项快照、逐卷 `status` / `filename` / `bytes` / `code` / `claimed_at`）。
+- 文件：`<数据库所在目录>/exports/{job_id}/exam-{exam_id}.{ext}`（默认数据库位于 `server/data/`），渲染成功即落盘；重复查询/下载直接复用。
 - 清理：过期（`expires_at`）后首次被访问时删除目录与元数据（惰性清理）；不做后台定时任务。
 - **惰性清理失败行为（fail-open）**：清理失败不影响本次请求响应（仍按 404 `EXPORT_JOB_NOT_FOUND` 返回）；失败仅记日志（固定分类 + job_id，不打印用户内容），目录与元数据留待下次访问重试清理；不得因清理失败复活作业或改写 items 状态。
 

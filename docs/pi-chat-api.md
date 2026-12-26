@@ -1,13 +1,12 @@
 # Pi Agent 前端接口档案
 
-版本：1.3；日期：2026-10-30。适用于 C 主后端＋独立 Pi AI 服务。
+基础契约版本：1.3（2026-10-30）。本文另补充 #57、#58 的 HTTP 分支行为。Streams 扩展见 [AI 平台接口](ai-platform-api.md)。
 
 前端只调用 **C 后端的 `/api/v1/*`**。本机默认地址为 `http://localhost:8000`；
 其他机器联调时由后端负责人提供实际地址。Pi 内部端口、模型密钥和服务凭证不发送给前端。
 页面由 C 后端托管时可使用相对路径；独立前端开发服务器应把 `/api` 代理到 C 后端。
 
-配套文件：`pi-chat-openapi.json`（可导入支持 OpenAPI 3.1 的工具）与
-`examples/pi-chat-client.mjs`（包含提交、轮询、取消和错误处理的客户端示例）。
+配套文件：[OpenAPI 1.3 快照](pi-chat-openapi.json)及[基础客户端示例](examples/pi-chat-client.mjs)。分支参数和节点接口见本文，超出该 OpenAPI 快照的覆盖范围。
 
 ## 1. 前端最短接入流程
 
@@ -59,7 +58,7 @@ POST /api/v1/chat
 | question_id | integer | 是 | 1–2147483647，必须是已有且可用的题目 |
 | message | string | 是 | 1–4000 个 Unicode 字符，不允许全空白或 NUL |
 | conversation_id | string | 否 | 后端返回的 UUID；限定同用户、同题目、同教学模式 |
-| parent_node_id | integer | 否 | 分支起点节点；必须同时属于该 conversation、该 question 与当前用户，任一不符返回 404 `NODE_NOT_FOUND`；不传则线性接到最后一条助手回复 |
+| parent_node_id | integer | 否 | 仅 HTTP 模式。须同时传 conversation_id，缺失返回 400 `INVALID_REQUEST`。节点必须属于该对话、该题与当前用户，否则返回 404 `NODE_NOT_FOUND` |
 | mode | string | 否 | solve / hint / review；新对话默认 solve，追问省略时继承 |
 | student_answer | string | review 每轮必填 | 1–4000 个 Unicode 字符，非空白，无 NUL；其他模式不接受 |
 
@@ -183,16 +182,16 @@ HTTP 错误和 failed 任务都会停止当前客户端轮询；网络错误可�
 ## 6. 对话和状态生命周期
 
 - 对话绑定当前用户、question_id 和教学模式。跨用户或跨题目返回 404；同对话改 mode 返回 409。
-- 服务端保存完整模型/工具消息；前端仅保存 conversation_id。
+- HTTP 模式由 Pi 内存保存模型及工具消息，由 C 将用户和助手节点写入 SQLite。客户端可通过 `GET /api/v1/conversations/{conversation_id}/nodes` 读取本人消息树，用 `PUT /api/v1/conversation-nodes/{node_id}` 和 `{"is_recommended":true}` 标记推荐。
 - 同一对话最多 12 轮成功提问；历史过长时返回 CONVERSATION_LIMIT。
 - 默认成功/失败/取消任务与闲置对话保存 1 小时，过期后访问返回 404。
-- 本版状态在 Pi 服务内存中，重启该服务后清空；C 后端重启后用户需要重新登录。
-- 本版提供三个教学模式、受限算术与一元一次方程求解/代入校验工具，消息接口接收文本；图片/PDF 上传、fork 和持久化对话树不包含在此契约中。
+- 重启 Pi 或等待上下文过期后，仍可查看 SQLite 中的历史节点。旧对话的推理续问需要重新开始。C 在同库重启后可继续验证未过期、未撤销的用户令牌。
+- 分叉请求从所选路径重建本轮上下文。成功后 Pi 仅保留该分支的真实新问答和工具消息，合成的祖先转录不会进入后续普通追问。需要再次按树路径传递上下文时，应带上所选父节点。分支路径过长时，C 返回 409 `CONVERSATION_TOO_LONG`。
+- 消息接口接收文本。试题 PDF 或图片需先通过[本地提取](questions.md#本地提取)生成草稿。
 
-## 7. 接入现有前端的修改点
+## 7. 前端接入参考
 
-现有 `web/js/api.js` 的 API.chat 直接返回 POST 结果，前端 `web/js/chat.js` 立即读取 data.reply。
-请把 API.chat 改为“提交＋轮询”的封装，完成后仍返回带 reply 的最终任务对象。
+仓库前端已通过 `web/js/api.js` 和 `web/js/pi-chat-client.js` 完成提交与轮询，`web/js/chat.js` 负责显示状态和最终回复。以下为其他客户端的接入参考。
 
 可以复制 `examples/pi-chat-client.mjs` 为 `web/js/pi-chat-client.js`，通过动态 import 引入：
 
@@ -318,12 +317,12 @@ try {
 
 **撤销边界：** POST 新任务被阻止；已接受的排队/运行任务仍可完成；本人仍可 GET 查询和 DELETE 取消。不要因发送被禁用就清空 job_id 或停止已有任务的查询。跨用户始终不可访问。撤销不退款、不删除历史、不强制中断供应商调用；已通过授权检查的提交仍可能返回 202。
 
-前端只持有用户登录 token。模型 Key、内部服务 token、用户 ID、额度或授权状态都不能作为提交字段。一个 Pi 实例使用平台统一模型配置，本版不提供用户 Key 上传、用户额度/计费、授权管理页面或教师授权接口。完整运维步骤、部署和数据边界见 [ai-access.md](ai-access.md)。现有 web 页面需要前端同学按本档案接入；本次交付的是可运行客户端、接口契约和后端实现。
+前端只持有用户登录 token。模型 Key、内部服务 token、用户 ID、额度或授权状态都不能作为提交字段。一个 Pi 实例使用平台统一模型配置，本版不提供用户 Key 上传、用户额度/计费、授权管理页面或教师授权接口。完整运维步骤、部署和数据边界见 [ai-access.md](ai-access.md)。本段保留 1.2 的 platform 兼容模式接入背景。当前默认模式及教师页面见第 11 节。
 
 
 ## 11. 教师自管API（1.3，默认teacher模式，优先于第10节旧平台模式）
 
-教师注册并登录后即可管理自己的API，无需旧CLI授权；学生按当前题目归属使用教师配置。第10节的全局CLI授权仅适用于显式AI_ROUTING_MODE=platform兼容模式。本版默认teacher，不能把旧平台配置作为失败回退。
+由管理员创建的教师账号登录后即可管理自己的API，无需旧CLI授权；学生按当前题目归属使用教师配置。第10节的全局CLI授权仅适用于显式AI_ROUTING_MODE=platform兼容模式。本版默认teacher，不能把旧平台配置作为失败回退。
 
 先选题，再调用GET /api/v1/ai/access?question_id=N。仍检查ai_access.allowed；附加reason_code、teacher_id和quota。quota含applies、limit、used、remaining、reset_at、timezone=Asia/Shanghai、scope=student_teacher_day。allowed=false时保留登录、草稿，按reason_code提示；网络/503不得使用旧缓存放行。GET查询不扣次数。
 
@@ -333,7 +332,7 @@ try {
 
 403 AI_API_DISABLED提示“教师已停用AI”；404 AI_API_NOT_CONFIGURED提示“教师尚未配置”；503 AI_CREDENTIALS_UNAVAILABLE/AI_API_UNAVAILABLE保留登录并提示联系教师/运维。409 AI_CREDENTIAL_CHANGED时清除当前conversation_id，以新对话重试，禁止自动重发。已有任务在停用后仍可查询/取消，不能因禁用新发送清空job_id。
 
-客户端示例见examples/teacher-api-client.mjs：getTeacherApi、replaceTeacherApi、setTeacherApiEnabled、getQuestionAiAccess；解题继续使用sendPiChat。页面只负责显隐，服务端会再次鉴权和扣次。现有web业务页面由前端同学接入，本次未修改。
+客户端示例见examples/teacher-api-client.mjs：getTeacherApi、replaceTeacherApi、setTeacherApiEnabled、getQuestionAiAccess；解题继续使用sendPiChat。页面已接入教师配置和额度展示，服务端在提交时再次鉴权和扣次。
 
 完整请求/响应、加密主密钥、默认模式变更、演示题归属admin限制和未实现范围见[teacher-api.md](teacher-api.md)。
 

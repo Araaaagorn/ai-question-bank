@@ -11,6 +11,8 @@
 
 ## WSL 本地启动
 
+当前单机启动推荐使用[部署手册](../docs/deployment.md)的 `scripts/run_local.py`。以下为分别启动两个模块的联调方式。
+
 需要 C 后端既有开发库、Python 3（测试及授权CLI）与 Node >=22.19。
 本项目提供用户目录安装脚本，不替换系统 Node：
 
@@ -38,7 +40,7 @@ python3 scripts/ai_access.py --db server/data/ai_question_bank.db status --usern
 python3 scripts/ai_access.py --db server/data/ai_question_bank.db grant --username student --expires-at 2026-12-31T23:59:59Z --reason "受控联调"
 ```
 
-所有角色默认无AI授权；配置模型Key、登录成功均不会自动授权。CLI需要可信服务器权限，不能交由前端调用。撤销/到期只阻止新提交，已有本人任务仍可查询/取消。授权保存在SQLite，详细边界及回退要求见 [../docs/ai-access.md](../docs/ai-access.md)。本版不含用户额度、收费和授权管理UI。
+在 platform 模式下，所有角色默认无 AI 授权。配置模型Key、登录成功均不会自动授权。CLI需要可信服务器权限，不能交由前端调用。撤销/到期只阻止新提交，已有本人任务仍可查询/取消。授权保存在SQLite，详细边界及回退要求见 [../docs/ai-access.md](../docs/ai-access.md)。教师模式的分级额度与用量见[用量说明](../docs/usage.md)。
 
 C 默认 `http://localhost:8000`，Pi 默认只监听 `127.0.0.1:8001`。
 演示配置脚本产生随机的内部服务凭证，保存到被 Git 忽略的 .env 中，不打印凭证。
@@ -49,7 +51,7 @@ C 默认 `http://localhost:8000`，Pi 默认只监听 `127.0.0.1:8001`。
 
 ## 切换真实模型
 
-在 `ai-service/.env` 配置：
+默认 teacher 模式在 Pi 环境设置 `AI_MOCK=0`，再由归属教师在网页「AI 配置」录入凭证。以下为 platform 兼容模式的 `ai-service/.env` 示例：
 
 ```dotenv
 AI_MOCK=0
@@ -61,7 +63,7 @@ AI_API_KEY=你的 API Key
 当前实现使用兼容 Chat Completions 的流式模型协议。AI_API_BASE_URL 是基础路径，
 SDK 会调用其 `/chat/completions`；供应商要求 `/v1` 时在 base 中包含 `/v1`。
 teacher模式Key由C加密保存、执行时交给Pi；platform模式由Pi环境提供。服务凭证与用户登录 token 分别校验；C 内部请求绕过代理且不跟随跳转。
-自动回归使用Mock与本地兼容HTTP模型，不消耗真实模型额度。先前V4.1-Flash真实验证记录见 `docs/pi-chat-evaluation.md`；该记录不能替代上线后的人工质量检查。一个Pi实例使用一套平台模型配置，不接受客户端或用户个人Key。
+自动回归使用Mock与本地兼容HTTP模型，不消耗真实模型额度。先前V4.1-Flash真实验证记录见 `docs/pi-chat-evaluation.md`；该记录不能替代上线后的人工质量检查。浏览器只向 C 后端提交教师配置，Pi 的执行凭据由可信服务提供。
 
 ## 模块和限制
 
@@ -73,7 +75,7 @@ teacher模式Key由C加密保存、执行时交给Pi；platform模式由Pi环境
 - 单请求最大 64 KiB，提问最大 4000 个 Unicode 字符。
 - 默认任务总预算 30 秒（含排队），最多 3 次模型调用、6 次工具调用，输出最多 2048 tokens。
 - 默认 4 个并行任务、32 个等待位置、1000 个对话；闲置/完成状态保存 1 小时。
-- 未启用持久化，重启 Pi 服务会清空任务和历史。未来需要持久化时应独立设计，不能把所有学生复用同一 Agent。
+- HTTP 模式下 Pi 任务和推理上下文在内存中，C 将对话节点持久化。Streams 模式支持任务与线性历史恢复，见[平台部署](../docs/ai-platform-delivery.md)。
 - 模型生成的文本不保证题目解答正确；质量验收需要真实题目集与人工核对。
 
 环境变量清单见 `.env.example`。服务关闭会向正在运行的 Agent 发送取消信号。

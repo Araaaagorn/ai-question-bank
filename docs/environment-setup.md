@@ -24,7 +24,7 @@ git clone <远程仓库地址> ai-question-bank
 cd ai-question-bank
 
 make build          # 编译 server/ai-question-bank-server
-make test           # 冒烟测试（自动启动服务并验证健康检查 + 静态页）
+make test           # 完整回归，依赖见部署与维护
 ```
 
 ## 3. 配置服务端
@@ -73,8 +73,7 @@ journalctl -u ai-question-bank -f          # 查看日志
 
 ## 6. nginx 前置：静态资源卸载与接口限流（T1-H / T3-C）
 
-生产环境建议在 C 服务前置 nginx：静态文件由 nginx 直出（不再占用 MHD 唯一
-请求线程），`/api/v1/*` 反代到 C 服务，并按 IP 对登录/对话接口限速。
+生产环境建议在 C 服务前置 nginx：静态文件由 nginx 直出，减少 C 工作线程的静态资源请求，`/api/v1/*` 反代到 C 服务，并按 IP 对登录/对话接口限速。
 配置与拓扑见 `deploy/nginx/ai-question-bank.conf`（含注释）。
 
 ```bash
