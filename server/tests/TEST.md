@@ -32,8 +32,11 @@ bash tests/run_tests.sh kv                 # 仅 kv 目录的测试（含 Phase 
 bash tests/run_tests.sh auth health        # 仅 auth 和 health 目录
 
 # 从项目根目录
-make test                                   # 等价于 bash tests/run_tests.sh --all
+make -C server test                         # C 后端单元及集成测试
+make test                                   # 包含 Pi、C、Web、Python 与隔离恢复演练
 ```
+
+完整回归所需的 Redis、Nginx、Node 版本和临时库说明见[部署与维护](../../docs/deployment.md#5-验收与排障)。
 
 ## 新增测试
 

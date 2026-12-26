@@ -1,11 +1,11 @@
 # AI+题库智能教学平台
 
 
-[部署与维护](docs/deployment.md) · [使用手册](docs/user-guide.md) · [用况与缺口](docs/用况实现状态与缺口分析.md) · [本次验收](docs/acceptance.md)
+[部署与维护](docs/deployment.md) · [使用手册](docs/user-guide.md) · [用况与缺口](docs/用况实现状态与缺口分析.md) · [交付验收记录](docs/acceptance.md)
 
 教师维护题库、审核投稿、配置 AI 和编排试卷。学生可投稿、提出修改建议、获取分层提示并沿对话树追问。管理员管理账号，检查内容、用量、审计和运行状态。
 
-默认 `teacher` 模式下，教师通过「AI 配置」绑定密钥。学生按题目所属教师使用额度，默认每天每位教师 20 次。平台兼容模式使用单独的[运维授权](docs/ai-access.md)。[设计图](OOA_OOD/README.md)保留课程阶段快照，当前范围以[用况核对表](docs/用况实现状态与缺口分析.md)为准。
+默认 `teacher` 模式下，教师通过「AI 配置」绑定密钥。学生按题目所属教师使用额度，默认每位学生对每位教师每天 20 次（上海自然日）。平台兼容模式使用单独的[运维授权](docs/ai-access.md)。[设计图](OOA_OOD/README.md)保留课程阶段快照，当前范围以[用况核对表](docs/用况实现状态与缺口分析.md)为准。
 
 ## 技术栈（C 语言）
 
@@ -15,7 +15,7 @@
 | ai-service | Node.js >=22.19 · TypeScript · Pi 0.84.1 | 内部模型执行、教学技能与异步队列 |
 | web（前端） | 纯 HTML / CSS / JS | 静态页面，由 C 服务端直接托管，无构建工具链 |
 | 构建 | GNU Make + gcc | 根 `Makefile` 统一分派各模块 |
-| 部署 | systemd（课程服务器 Linux） | 见 `docs/environment-setup.md` |
+| 部署 | systemd（课程服务器 Linux） | 见[部署与维护](docs/deployment.md) |
 
 ## 目录结构
 
@@ -27,14 +27,15 @@
 │   ├── include/           # 头文件（config/db/http/routes/ai）
 │   ├── src/               # 源码（main/http_server/routes/db/ai_client/config）
 │   ├── third_party/       # cJSON（单文件库，MIT 协议）
-│   ├── tests/             # 冒烟测试脚本
+│   ├── tests/             # C 单元与 API 集成测试
 │   └── .env.example       # 环境变量配置示例
+├── ai-service/            # Node.js/TypeScript Pi 模型执行服务
 ├── web/                   # 静态前端（index.html / css / js）
 ├── docs/                  # 需求文档、架构说明、环境部署指南
 ├── OOA_OOD/               # 面向对象分析与设计文档（UML 图 + PlantUML 源文件）
 ├── scripts/               # 环境检查/安装、GitHub 初始化
 ├── deploy/                # 部署配置（systemd 服务示例）
-└── .github/               # PR 模板、CODEOWNERS、CI workflow、分支保护
+└── .github/               # PR 模板、CODEOWNERS、CI workflow
 ```
 
 新增语言/功能时如何扩展：见 [`docs/architecture.md`](docs/architecture.md)。
@@ -45,6 +46,7 @@
 
 ```bash
 bash scripts/find_ai_node.sh || bash scripts/install_ai_node.sh
+export PATH="$(dirname "$(bash scripts/find_ai_node.sh)"):$PATH"
 make -C ai-service install
 make lint build
 python3 scripts/run_local.py --init-only
@@ -65,7 +67,7 @@ C 主后端通过内部 HTTP 接口调用独立的 Node.js/TypeScript Pi 服务�
 - 启动与模型配置：[ai-service/README.md](ai-service/README.md)
 - V4.1-Flash真实模型阶段验证：[docs/pi-chat-evaluation.md](docs/pi-chat-evaluation.md)
 - 前端接口档案：[docs/pi-chat-api.md](docs/pi-chat-api.md)
-- OpenAPI：[docs/pi-chat-openapi.json](docs/pi-chat-openapi.json)
+- 基础接口 OpenAPI 1.3 快照：[docs/pi-chat-openapi.json](docs/pi-chat-openapi.json)
 - 可用客户端示例：[docs/examples/pi-chat-client.mjs](docs/examples/pi-chat-client.mjs)
 
 ## 协作规范
